@@ -1,0 +1,877 @@
+#include "barDeco.hpp"
+
+#include <hyprland/src/Compositor.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/state/LayerState.hpp>
+#include <hyprland/src/desktop/state/ViewHitTester.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#include <hyprland/src/desktop/view/LayerSurface.hpp>
+#include <hyprland/src/helpers/MiscFunctions.hpp>
+#include <hyprland/src/keybinds/Manager.hpp>
+#include <hyprland/src/managers/SeatManager.hpp>
+#include <hyprland/src/managers/input/InputManager.hpp>
+#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/config/ConfigManager.hpp>
+#include <hyprland/src/config/shared/animation/AnimationTree.hpp>
+#include <hyprland/src/config/shared/parserUtils/ParserUtils.hpp>
+#include <hyprland/src/config/shared/complex/ComplexDataTypes.hpp>
+#include <hyprland/src/config/supplementary/executor/Executor.hpp>
+#include <hyprland/src/config/shared/actions/ConfigActions.hpp>
+#include <hyprland/src/animation/AnimationManager.hpp>
+#include <hyprland/src/protocols/LayerShell.hpp>
+#include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/layout/LayoutManager.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
+#include <hyprland/src/state/MonitorState.hpp>
+
+#include <cairo/cairo.h>
+
+#include "globals.hpp"
+#include "BarPassElement.hpp"
+
+#include <climits>
+#include <cmath>
+#include <cstdlib>
+
+using namespace Render::GL;
+
+static CHyprColor configColor(Config::INTEGER color) {
+    return CHyprColor{sc<uint64_t>(color)};
+}
+
+static CHyprColor withAlpha(CHyprColor c, float a) {
+    c.a *= a;
+    return c;
+}
+
+CCustardBar::CCustardBar(PHLWINDOW pWindow) : IHyprWindowDecoration(pWindow) {
+    m_pWindow = pWindow;
+
+    const auto PMONITOR         = pWindow->m_monitor.lock();
+    PMONITOR->m_scheduledRecalc = true;
+
+    // button events
+    m_pMouseButtonCallback = Event::bus()->m_events.input.mouse.button.listen([&](IPointer::SButtonEvent e, Event::SCallbackInfo& info) { onMouseButton(info, e); });
+    m_pTouchDownCallback   = Event::bus()->m_events.input.touch.down.listen([&](ITouch::SDownEvent e, Event::SCallbackInfo& info) { onTouchDown(info, e); });
+    m_pTouchUpCallback     = Event::bus()->m_events.input.touch.up.listen([&](ITouch::SUpEvent e, Event::SCallbackInfo& info) { onTouchUp(info, e); });
+
+    // move events
+    m_pTouchMoveCallback = Event::bus()->m_events.input.touch.motion.listen([&](ITouch::SMotionEvent e, Event::SCallbackInfo& info) { onTouchMove(info, e); });
+    m_pMouseMoveCallback = Event::bus()->m_events.input.mouse.move.listen([&](Vector2D c, Event::SCallbackInfo& info) { onMouseMove(c); });
+
+    Animation::mgr()->createAnimation(configColor(g_pGlobalState->config.barColor->value()), m_cRealBarColor, Config::animationTree()->getAnimationPropertyConfig("border"),
+                                      pWindow, AVARDAMAGE_NONE);
+    m_cRealBarColor->setUpdateCallback([&](auto) { damageEntire(); });
+}
+
+CCustardBar::~CCustardBar() {
+    std::erase(g_pGlobalState->bars, m_self);
+}
+
+bool CCustardBar::shown() {
+    return !m_hidden && g_pGlobalState->config.enabled->value() && validMapped(m_pWindow);
+}
+
+SDecorationPositioningInfo CCustardBar::getPositioningInfo() {
+    const auto                 HEIGHT     = g_pGlobalState->config.barHeight->value();
+    const auto                 ENABLED    = g_pGlobalState->config.enabled->value();
+    const auto                 PRECEDENCE = g_pGlobalState->config.barPrecedenceOverBorder->value();
+
+    SDecorationPositioningInfo info;
+    info.policy         = m_hidden ? DECORATION_POSITION_ABSOLUTE : DECORATION_POSITION_STICKY;
+    info.edges          = DECORATION_EDGE_TOP;
+    info.priority       = PRECEDENCE ? 10005 : 5000;
+    info.reserved       = true;
+    info.desiredExtents = {{0, sc<int>(m_hidden || !ENABLED ? 0 : HEIGHT)}, {0, 0}};
+    return info;
+}
+
+void CCustardBar::onPositioningReply(const SDecorationPositioningReply& reply) {
+    if (reply.assignedGeometry.size() != m_bAssignedBox.size())
+        m_bWindowSizeChanged = true;
+
+    m_bAssignedBox = reply.assignedGeometry;
+}
+
+std::string CCustardBar::getDisplayName() {
+    return NAME;
+}
+
+bool CCustardBar::inputIsValid() {
+    if (!g_pGlobalState->config.enabled->value() || m_hidden)
+        return false;
+
+    if (g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(m_pWindow->wlSurface()->resource()))
+        return false;
+
+    const auto MOUSE    = g_pInputManager->getMouseCoordsInternal();
+    auto       PMONITOR = Desktop::focusState()->monitor();
+
+    if (!PMONITOR)
+        return false;
+
+    Desktop::CViewHitTester hitTester{*Desktop::viewState()};
+
+    const auto              WINDOWATCURSOR = hitTester.windowAt(MOUSE, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
+
+    auto                    focusState = Desktop::focusState();
+    auto                    window     = focusState->window();
+
+    // The focused window's bar can sit under another window, and a press there
+    // belongs to that window.
+    if (WINDOWATCURSOR != m_pWindow && (m_pWindow != window || WINDOWATCURSOR))
+        return false;
+
+    PHLLS    foundSurface = nullptr;
+    Vector2D surfaceCoords;
+
+    // Check Top Layer
+    hitTester.layerSurfaceAt(MOUSE, &PMONITOR->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_TOP], &surfaceCoords, &foundSurface);
+    if (foundSurface)
+        return false;
+
+    // Check Overlay Layer
+    hitTester.layerSurfaceAt(MOUSE, &PMONITOR->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY], &surfaceCoords, &foundSurface);
+    if (foundSurface)
+        return false;
+
+    return true;
+}
+
+void CCustardBar::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e) {
+    if (e.state != WL_POINTER_BUTTON_STATE_PRESSED) {
+        // The release belongs to the bar that took the press, wherever the
+        // pointer is now: one let go off the bar still ends its drag, and
+        // still has to be kept from the window.
+        if (m_bCancelledDown || m_bDraggingThis || m_pressedButton >= 0)
+            handleUpEvent(info);
+        return;
+    }
+
+    if (!inputIsValid())
+        return;
+
+    handleDownEvent(info, std::nullopt);
+}
+
+void CCustardBar::onTouchDown(Event::SCallbackInfo& info, ITouch::SDownEvent e) {
+    // Don't do anything if you're already grabbed a window with another finger
+    if (!inputIsValid() || e.touchID != 0)
+        return;
+
+    handleDownEvent(info, e);
+}
+
+void CCustardBar::onTouchUp(Event::SCallbackInfo& info, ITouch::SUpEvent e) {
+    // A tap on a button, or a double tap, leaves no drag pending, and its press
+    // was taken all the same: left armed, the bar would swallow the release of
+    // the next mouse click in the window.
+    if (!m_bTouchEv || e.touchID != m_touchId || !(m_bDragPending || m_bCancelledDown || m_bDraggingThis || m_pressedButton >= 0))
+        return;
+
+    handleUpEvent(info);
+}
+
+void CCustardBar::onMouseMove(Vector2D coords) {
+    if (!shown())
+        return;
+
+    const auto BOX     = assignedBoxGlobal();
+    const auto COORDS  = cursorRelativeToBar();
+    const bool OVERBAR = VECINRECT(COORDS, 0, 0, BOX.w, BOX.h);
+
+    // buttons_on_hover: the buttons only exist while the cursor is over the bar,
+    // so the whole bar has to be redrawn as the cursor crosses its edge.
+    if (OVERBAR != m_bBarHovered) {
+        m_bBarHovered = OVERBAR;
+        if (g_pGlobalState->config.buttonsOnHover->value())
+            damageEntire();
+    }
+
+    // Which button the pointer is over, for its hover look. Only checked for
+    // whether another window is in the way when the pointer is on this bar.
+    const int HOVERED = OVERBAR && inputIsValid() ? buttonAt(COORDS) : -1;
+    if (HOVERED != m_hoveredButton) {
+        m_hoveredButton = HOVERED;
+        damageEntire();
+    }
+
+    if (!m_bDragPending || m_bTouchEv || !validMapped(m_pWindow) || m_touchId != 0)
+        return;
+
+    m_bDragPending = false;
+    handleMovement();
+}
+
+void CCustardBar::onTouchMove(Event::SCallbackInfo& info, ITouch::SMotionEvent e) {
+    if (!m_bDragPending || !m_bTouchEv || !validMapped(m_pWindow) || e.touchID != m_touchId)
+        return;
+
+    if (!m_bDraggingThis) {
+        // Initial setup for dragging a window.
+        (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_ENABLE, m_pWindow.lock());
+        // Pin it so you can change workspaces while dragging a window
+        (void)Config::Actions::pinWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_ENABLE, m_pWindow.lock());
+
+        g_layoutManager->beginDragTarget(m_pWindow.lock()->layoutTarget(), MBIND_MOVE);
+        m_bDraggingThis = true;
+    }
+}
+
+void CCustardBar::handleDownEvent(Event::SCallbackInfo& info, std::optional<ITouch::SDownEvent> touchEvent) {
+    m_bTouchEv = touchEvent.has_value();
+    if (m_bTouchEv)
+        m_touchId = touchEvent.value().touchID;
+
+    const auto PWINDOW = m_pWindow.lock();
+
+    auto       COORDS = cursorRelativeToBar();
+    if (m_bTouchEv) {
+        ITouch::SDownEvent e        = touchEvent.value();
+        PHLMONITOR         PMONITOR = nullptr;
+        for (auto& m : State::monitorState()->monitors()) {
+            if (m->m_name == (!e.device->m_boundOutput.empty() ? e.device->m_boundOutput : "")) {
+                PMONITOR = m;
+                break;
+            }
+        }
+        PMONITOR = PMONITOR ? PMONITOR : Desktop::focusState()->monitor();
+        COORDS   = Vector2D(PMONITOR->m_position.x + e.pos.x * PMONITOR->m_size.x, PMONITOR->m_position.y + e.pos.y * PMONITOR->m_size.y) - assignedBoxGlobal().pos();
+    }
+
+    const auto HEIGHT          = g_pGlobalState->config.barHeight->value();
+    const auto ON_DOUBLE_CLICK = g_pGlobalState->config.onDoubleClick->value();
+
+    // Hyprland measures its border resize band from the window's content, so for
+    // a titled window the band sits under the bar and the edge above the bar
+    // never resizes. A press in the band above the bar starts that resize here.
+    if (!m_bTouchEv && startTopEdgeResize(info, PWINDOW, COORDS))
+        return;
+
+    if (!VECINRECT(COORDS, 0, 0, assignedBoxGlobal().w, HEIGHT - 1)) {
+
+        if (m_bDraggingThis) {
+            if (m_bTouchEv)
+                (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_DISABLE);
+            g_layoutManager->endDragTarget();
+            LOG(Log::DEBUG, "[CustardBars] Dragging ended on {:x}", (uintptr_t)PWINDOW.get());
+        }
+
+        m_bDraggingThis = false;
+        m_bDragPending  = false;
+        m_bTouchEv      = false;
+        return;
+    }
+
+    // don't swallow clicks meant for xdg popups (e.g. context menus) overlapping the bar
+    if (PWINDOW->hasPopupAt(COORDS + assignedBoxGlobal().pos()))
+        return;
+
+    if (Desktop::focusState()->window() != PWINDOW)
+        Desktop::focusState()->fullWindowFocus(PWINDOW, Desktop::FOCUS_REASON_CLICK);
+
+    if (PWINDOW->isFloating())
+        Desktop::windowState()->raise(PWINDOW);
+
+    info.cancelled   = true;
+    m_bCancelledDown = true;
+
+    // A button acts on release, so it shows pressed until then.
+    const int BUTTON = buttonAt(COORDS);
+    if (BUTTON >= 0) {
+        m_pressedButton = BUTTON;
+        m_hoveredButton = BUTTON;
+        m_bDragPending  = false;
+        damageEntire();
+        return;
+    }
+
+    if (!ON_DOUBLE_CLICK.empty() &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(Time::steadyNow() - m_lastMouseDown).count() < 400 /* Arbitrary delay I found suitable */) {
+        Config::Supplementary::executor()->spawn(ON_DOUBLE_CLICK);
+        m_bDragPending = false;
+    } else {
+        m_lastMouseDown = Time::steadyNow();
+        m_bDragPending  = true;
+    }
+}
+
+bool CCustardBar::startTopEdgeResize(Event::SCallbackInfo& info, PHLWINDOW window, const Vector2D& coords) {
+    static const auto RESIZEONBORDER = CConfigValue<Config::INTEGER>("general:resize_on_border");
+    static const auto EXTENDGRAB     = CConfigValue<Config::INTEGER>("general:extend_border_grab_area");
+
+    if (!*RESIZEONBORDER || !window || !window->isFloating() || Fullscreen::controller()->isFullscreen(window))
+        return false;
+
+    // The band runs from the top of the bar out over the border and the grab
+    // area beyond it, across the bar's width and the grab area at its corners.
+    const double GRAB  = window->presentation().borderSize() + *EXTENDGRAB;
+    const double WIDTH = assignedBoxGlobal().w;
+    if (coords.y >= 0 || coords.y < -GRAB || coords.x < -GRAB || coords.x >= WIDTH + GRAB)
+        return false;
+
+    if (Desktop::focusState()->window() != window)
+        Desktop::focusState()->fullWindowFocus(window, Desktop::FOCUS_REASON_CLICK);
+    Desktop::windowState()->raise(window);
+
+    g_layoutManager->beginDragTarget(window->layoutTarget(), MBIND_RESIZE);
+
+    // The press never reaches Hyprland, so neither does the release: the up
+    // handler ends the resize the way it ends a titlebar drag.
+    info.cancelled   = true;
+    m_bCancelledDown = true;
+    m_bDraggingThis  = true;
+    m_bDragPending   = false;
+    return true;
+}
+
+void CCustardBar::handleUpEvent(Event::SCallbackInfo& info) {
+    // Only the bar that took the press gets here, and its window can have lost
+    // focus by the release, as one minimized from its own button has. The
+    // release is still this bar's: left armed, it would swallow the release of
+    // a later click in the window, and the app would see the button held down.
+    if (m_bCancelledDown)
+        info.cancelled = true;
+
+    m_bCancelledDown = false;
+
+    // A button runs when let go over the one it was pressed on; moving off
+    // first takes the press back. A tap has nowhere else to be.
+    if (m_pressedButton >= 0) {
+        const int  PRESSED = m_pressedButton;
+        const bool OVER    = m_bTouchEv || buttonAt(cursorRelativeToBar()) == PRESSED;
+        m_pressedButton    = -1;
+        damageEntire();
+        if (OVER && PRESSED < sc<int>(g_pGlobalState->buttons.size()))
+            Config::Supplementary::executor()->spawn(g_pGlobalState->buttons[PRESSED].cmd);
+    }
+
+    if (m_bDraggingThis) {
+        g_layoutManager->endDragTarget();
+        m_bDraggingThis = false;
+        if (m_bTouchEv)
+            (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_DISABLE);
+
+        LOG(Log::DEBUG, "[CustardBars] Dragging ended on {:x}", (uintptr_t)m_pWindow.lock().get());
+    }
+
+    m_bDragPending = false;
+    m_bTouchEv     = false;
+    m_touchId      = 0;
+}
+
+void CCustardBar::handleMovement() {
+    g_layoutManager->beginDragTarget(m_pWindow.lock()->layoutTarget(), MBIND_MOVE);
+    m_bDraggingThis = true;
+    LOG(Log::DEBUG, "[CustardBars] Dragging initiated on {:x}", (uintptr_t)m_pWindow.lock().get());
+}
+
+std::vector<CCustardBar::SSlot> CCustardBar::buttonSlots(double barWidth) {
+    const auto& c            = g_pGlobalState->config;
+    const auto  HEIGHT       = c.barHeight->value();
+    const auto  PADDING      = c.barPadding->value();
+    const auto  GAP          = c.barButtonPadding->value();
+    const bool  BUTTONSRIGHT = c.barButtonsAlignment->value() != "left";
+
+    std::vector<SSlot> slots;
+    double             room   = barWidth - PADDING * 2.0;
+    double             offset = PADDING;
+    for (size_t i = 0; i < g_pGlobalState->buttons.size(); ++i) {
+        const double SIZE = g_pGlobalState->buttons[i].size;
+        if (room < SIZE)
+            break;
+        room -= SIZE + GAP;
+
+        const double X = BUTTONSRIGHT ? barWidth - offset - SIZE : offset;
+        slots.push_back({i, CBox{X, std::floor((HEIGHT - SIZE) / 2.0), SIZE, SIZE}});
+        offset += SIZE + GAP;
+    }
+    return slots;
+}
+
+int CCustardBar::buttonAt(const Vector2D& coords) {
+    if (g_pGlobalState->config.buttonsOnHover->value() && !m_bBarHovered)
+        return -1;
+
+    // Half the gap either side belongs to the button, so there is no dead
+    // strip between two.
+    const double HALFGAP = g_pGlobalState->config.barButtonPadding->value() / 2.0;
+    for (const auto& s : buttonSlots(assignedBoxGlobal().w)) {
+        if (VECINRECT(coords, s.box.x - HALFGAP, s.box.y, s.box.x + s.box.w + HALFGAP, s.box.y + s.box.h))
+            return s.index;
+    }
+    return -1;
+}
+
+void CCustardBar::renderBarTitle(const Vector2D& bufferSize, const float scale) {
+    const auto COLORVAL         = g_pGlobalState->config.textColor->value();
+    const auto SIZE             = g_pGlobalState->config.barTextSize->value();
+    const auto WEIGHT           = g_pGlobalState->config.barTextWeight->value();
+    const auto FONT             = g_pGlobalState->config.barTextFont->value();
+    const auto ALIGN            = g_pGlobalState->config.barTextAlign->value();
+    const auto BARPADDING       = g_pGlobalState->config.barPadding->value();
+    const auto BARBUTTONPADDING = g_pGlobalState->config.barButtonPadding->value();
+
+    float      buttonSizes = BARBUTTONPADDING;
+    for (auto& b : g_pGlobalState->buttons) {
+        buttonSizes += b.size + BARBUTTONPADDING;
+    }
+
+    const int  scaledSize        = std::round(SIZE * scale);
+    const auto scaledButtonsSize = buttonSizes * scale;
+    const auto scaledBarPadding  = BARPADDING * scale;
+    const int  paddingTotal      = scaledBarPadding * 2 + scaledButtonsSize + (ALIGN != "left" ? scaledButtonsSize : 0);
+    const int  maxWidth          = std::clamp(sc<int>(bufferSize.x - paddingTotal), 0, INT_MAX);
+
+    if (m_szLastTitle.empty() || maxWidth < 1) {
+        m_pTextTex = nullptr;
+        return;
+    }
+
+    const CHyprColor COLOR = m_bForcedTitleColor.value_or(configColor(COLORVAL));
+    m_pTextTex             = g_pHyprRenderer->renderText(m_szLastTitle, COLOR, scaledSize, false, FONT, maxWidth, WEIGHT.m_value);
+}
+
+bool CCustardBar::buttonActive(const SCustardButton& button) {
+    const auto PWINDOW = m_pWindow.lock();
+    if (!PWINDOW || button.activeWhen.empty())
+        return false;
+    if (button.activeWhen == "maximized")
+        return Fullscreen::controller()->isFullscreen(PWINDOW, Fullscreen::FSMODE_MAXIMIZED);
+    if (button.activeWhen == "fullscreen")
+        return Fullscreen::controller()->isFullscreen(PWINDOW, Fullscreen::FSMODE_FULLSCREEN);
+    if (button.activeWhen == "floating")
+        return PWINDOW->isFloating();
+    if (button.activeWhen == "pinned")
+        return !!(PWINDOW->m_state & Desktop::View::WINDOW_STATE_PINNED);
+    return false;
+}
+
+// A PNG, `height` pixels high, drawn in `color` from its alpha when tinted.
+// Scaled by whole steps with no smoothing, so pixel art stays sharp.
+static SP<Render::ITexture> imageTexture(std::string path, int height, const CHyprColor& color, bool tint) {
+    if (path.starts_with("~/")) {
+        const char* home = std::getenv("HOME");
+        path             = std::string(home ? home : "") + path.substr(1);
+    }
+
+    auto* src = cairo_image_surface_create_from_png(path.c_str());
+    if (cairo_surface_status(src) != CAIRO_STATUS_SUCCESS || height < 1) {
+        cairo_surface_destroy(src);
+        return nullptr;
+    }
+
+    const int    W = cairo_image_surface_get_width(src), H = cairo_image_surface_get_height(src);
+    const double S = sc<double>(height) / H;
+
+    auto*        dst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, std::max(1, sc<int>(std::round(W * S))), height);
+    auto*        cr  = cairo_create(dst);
+    cairo_scale(cr, S, S);
+    auto* pattern = cairo_pattern_create_for_surface(src);
+    cairo_pattern_set_filter(pattern, std::abs(S - std::round(S)) < 1e-6 ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_GOOD);
+    if (tint) {
+        cairo_set_source_rgba(cr, color.r, color.g, color.b, color.a);
+        cairo_mask(cr, pattern);
+    } else {
+        cairo_set_source(cr, pattern);
+        cairo_paint(cr);
+    }
+    cairo_pattern_destroy(pattern);
+    cairo_destroy(cr);
+    cairo_surface_flush(dst);
+
+    auto tex = g_pHyprRenderer->createTexture(dst);
+    cairo_surface_destroy(dst);
+    cairo_surface_destroy(src);
+    return tex;
+}
+
+SP<Render::ITexture> CCustardBar::iconTexture(SCustardButton& button, bool active, float scale, const CHyprColor& color) {
+    const bool         USEACTIVE = active && (!button.iconActive.empty() || !button.imageActive.empty());
+    const std::string& TEXT      = USEACTIVE ? button.iconActive : button.icon;
+    const std::string& IMAGE     = USEACTIVE ? button.imageActive : button.image;
+    SIconFace&         face      = USEACTIVE ? button.faceActive : button.face;
+
+    if (TEXT.empty() && IMAGE.empty())
+        return nullptr;
+
+    if (face.tex && face.tex->m_texID != 0 && std::abs(face.scale - scale) < 1e-6 && face.color == color && !m_bButtonsDirty)
+        return face.tex;
+
+    const float ICONSIZE = button.iconSize > 0 ? button.iconSize : button.size * 0.62F;
+    const int   PIXELS   = std::round(ICONSIZE * scale);
+
+    face.tex   = !IMAGE.empty() ? imageTexture(IMAGE, PIXELS, color, button.tint) :
+                                  g_pHyprRenderer->renderText(TEXT, color, PIXELS, false, g_pGlobalState->config.barTextFont->value(), std::round(button.size * scale));
+    face.scale = scale;
+    face.color = color;
+    return face.tex;
+}
+
+void CCustardBar::renderButtons(Render::CRenderContext& ctx, const CBox& barBox, const float scale, const float a, const Render::SWindowRenderPresentation& presentation) {
+    const auto& c = g_pGlobalState->config;
+    if (c.buttonsOnHover->value() && !m_bBarHovered)
+        return;
+
+    const auto INACTIVECOLOR = c.inactiveButtonColor->value();
+    const auto SHADOW        = c.buttonShadow->value();
+    const int  OFFSET        = c.buttonShadowOffset->value();
+    const int  RANGE         = c.buttonShadowRange->value();
+    const int  LIFT          = c.buttonHoverLift->value();
+    const int  BORDER        = c.buttonBorderSize->value();
+    const auto RADIUS        = c.buttonRadius->value();
+    const auto HOVERCOLOR    = configColor(c.buttonHoverColor->value());
+    const auto PRESSEDCOLOR  = configColor(c.buttonPressedColor->value());
+    const bool ICONONHOVER   = c.iconOnHover->value();
+    const bool HARD          = SHADOW == "hard" && OFFSET > 0;
+    const bool SOFT          = SHADOW == "soft";
+
+    // From a box in logical pixels on the bar to the monitor's pixels.
+    const auto onScreen = [&](CBox b) { return CBox{barBox.x + b.x * scale, barBox.y + b.y * scale, b.w * scale, b.h * scale}.round(); };
+
+    for (const auto& slot : buttonSlots(barBox.w / scale)) {
+        auto&      button  = g_pGlobalState->buttons[slot.index];
+        const bool HOVERED = m_hoveredButton == sc<int>(slot.index);
+        // Held, and still over it: let go now, and it runs.
+        const bool PRESSED = HOVERED && m_pressedButton == sc<int>(slot.index);
+
+        const int  ROUND = std::round((RADIUS < 0 ? button.size / 2.0 : std::min<double>(RADIUS, button.size / 2.0)) * scale);
+
+        // In a hard shadow the face rises off it under the pointer and is
+        // pushed into it when pressed; the shadow itself stays put.
+        CBox face = slot.box;
+        if (HARD)
+            face.translate(PRESSED ? Vector2D{sc<double>(OFFSET), sc<double>(OFFSET)} : HOVERED ? Vector2D{-sc<double>(LIFT), -sc<double>(LIFT)} : Vector2D{});
+
+        const CBox FACE = onScreen(face);
+
+        if (HARD)
+            g_pHyprOpenGL->renderRect(ctx, onScreen(slot.box.copy().translate({sc<double>(OFFSET), sc<double>(OFFSET)})), withAlpha(configColor(c.buttonShadowColor->value()), a),
+                                      {.round = ROUND, .roundingPower = 2.F});
+
+        // Soft: a raised face, lit from the top left; deeper under the pointer,
+        // sunk in when pressed.
+        if (SOFT && !PRESSED) {
+            const double D = (OFFSET + (HOVERED ? 1 : 0)) * scale;
+            const int    R = std::round((RANGE + (HOVERED ? 2 : 0)) * scale);
+            // A shadow fades out over its range, inside the box it is given.
+            // The light one goes first: where the two overlap, the dark one,
+            // which is the one that reads, stays on top.
+            g_pHyprOpenGL->renderRoundedShadow(ctx, FACE.copy().translate({-D, -D}).expand(R), ROUND + R, 2.F, R,
+                                               Config::CGradientValueData(configColor(c.buttonShadowLightColor->value())), a, presentation);
+            g_pHyprOpenGL->renderRoundedShadow(ctx, FACE.copy().translate({D, D}).expand(R), ROUND + R, 2.F, R,
+                                               Config::CGradientValueData(configColor(c.buttonShadowColor->value())), a, presentation);
+        }
+
+        CHyprColor bg = button.bgcol;
+        if (INACTIVECOLOR > 0 && !m_bWindowHasFocus)
+            bg = configColor(INACTIVECOLOR);
+
+        CBox inner = FACE;
+        if (BORDER > 0) {
+            g_pHyprOpenGL->renderRect(ctx, FACE, withAlpha(configColor(c.buttonBorderColor->value()), a), {.round = ROUND, .roundingPower = 2.F});
+            const double B = std::round(BORDER * scale);
+            inner          = CBox{FACE.x + B, FACE.y + B, FACE.w - 2 * B, FACE.h - 2 * B};
+        }
+        const int INNERROUND = std::max(0, ROUND - sc<int>(std::round(BORDER * scale)));
+
+        if (bg.a > 0 && inner.w > 0 && inner.h > 0)
+            g_pHyprOpenGL->renderRect(ctx, inner, withAlpha(bg, a), {.round = INNERROUND, .roundingPower = 2.F});
+
+        if (SOFT && PRESSED)
+            g_pHyprOpenGL->renderInnerGlow(ctx, inner, INNERROUND, 2.F, std::round(RANGE * scale), Config::CGradientValueData(configColor(c.buttonShadowColor->value())), 2, a);
+
+        if (HOVERED && !PRESSED && HOVERCOLOR.a > 0)
+            g_pHyprOpenGL->renderRect(ctx, inner, withAlpha(HOVERCOLOR, a), {.round = INNERROUND, .roundingPower = 2.F});
+        if (PRESSED && PRESSEDCOLOR.a > 0)
+            g_pHyprOpenGL->renderRect(ctx, inner, withAlpha(PRESSEDCOLOR, a), {.round = INNERROUND, .roundingPower = 2.F});
+
+        if (ICONONHOVER && m_hoveredButton < 0)
+            continue;
+
+        const CHyprColor FG  = button.userfg ? button.fgcol : (bg.r + bg.g + bg.b < 1.5) ? CHyprColor(0xFFFFFFFF) : CHyprColor(0xFF000000);
+        const auto       TEX = iconTexture(button, buttonActive(button), scale, FG);
+        if (!TEX || TEX->m_texID == 0)
+            continue;
+
+        CBox icon = {FACE.x + (FACE.w - TEX->m_size.x) / 2.0, FACE.y + (FACE.h - TEX->m_size.y) / 2.0, TEX->m_size.x, TEX->m_size.y};
+        icon.round(); // whole pixels, or the icon is sampled between them and blurs
+        g_pHyprOpenGL->renderTexture(ctx, TEX, icon, {.a = a});
+    }
+}
+
+void CCustardBar::draw(Render::CRenderContext& ctx, PHLMONITOR monitor, const float& a, const Render::SWindowRenderPresentation& presentation) {
+    const auto ENABLED = g_pGlobalState->config.enabled->value();
+
+    if (m_bLastEnabledState != ENABLED) {
+        m_bLastEnabledState = ENABLED;
+        g_pDecorationPositioner->repositionDeco(this);
+    }
+
+    if (m_hidden || !validMapped(m_pWindow) || !ENABLED)
+        return;
+
+    const auto PWINDOW = m_pWindow.lock();
+
+    if (!PWINDOW->m_ruleApplicator->decorate().valueOrDefault())
+        return;
+
+    // The blur behind follows the window's fade alone, as Hyprland's own blur
+    // behind the window does; `a` carries the window's opacity as well.
+    auto data = CCustardBarPassElement::SBarData{this, a, presentation.fadeAlpha, presentation};
+    Render::IHyprRenderer::addPassElement(ctx, makeUnique<CCustardBarPassElement>(data));
+}
+
+void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, const float& a, float blurA, const Render::SWindowRenderPresentation& presentation) {
+    const auto  PWINDOW = m_pWindow.lock();
+
+    static auto PENABLEBLURGLOBAL = CConfigValue<Config::BOOL>("decoration:blur:enabled");
+    const auto  BARCOLOR          = g_pGlobalState->config.barColor->value();
+    const auto  HEIGHT            = g_pGlobalState->config.barHeight->value();
+    const auto  PRECEDENCE        = g_pGlobalState->config.barPrecedenceOverBorder->value();
+    const auto  ALIGNBUTTONS      = g_pGlobalState->config.barButtonsAlignment->value();
+    const auto  ENABLETITLE       = g_pGlobalState->config.barTitleEnabled->value();
+    const auto  ENABLEBLUR        = g_pGlobalState->config.barBlur->value();
+    const auto  SEPARATOR         = g_pGlobalState->config.separatorSize->value();
+
+    const bool  FOCUSED = PWINDOW == Desktop::focusState()->window();
+    if (FOCUSED != m_bWindowHasFocus) {
+        m_bWindowHasFocus = FOCUSED;
+        m_bButtonsDirty   = true;
+    }
+
+    const CHyprColor DEST_COLOR = m_bForcedBarColor.value_or(configColor(BARCOLOR));
+    if (DEST_COLOR != m_cRealBarColor->goal())
+        *m_cRealBarColor = DEST_COLOR;
+
+    CHyprColor color = m_cRealBarColor->value();
+
+    color.a *= a;
+    const bool BUTTONSRIGHT = ALIGNBUTTONS != "left";
+    const bool SHOULDBLUR   = ENABLEBLUR && *PENABLEBLURGLOBAL && color.a < 1.F;
+
+    if (HEIGHT < 1) {
+        m_iLastHeight = HEIGHT;
+        return;
+    }
+
+    const auto PWORKSPACE      = PWINDOW->m_workspace;
+    const auto WORKSPACEOFFSET = PWORKSPACE && !(PWINDOW->m_state & Desktop::View::WINDOW_STATE_PINNED) ? PWORKSPACE->m_renderOffset->value() : Vector2D();
+
+    const auto ROUNDING = PWINDOW->presentation().rounding() + (PRECEDENCE ? 0 : PWINDOW->presentation().borderSize());
+
+    const auto scaledRounding = ROUNDING > 0 ? ROUNDING * pMonitor->m_scale - 2 /* idk why but otherwise it looks bad due to the gaps */ : 0;
+
+    m_seExtents = {{0, sc<int>(HEIGHT)}, {}};
+
+    const auto DECOBOX = assignedBoxGlobal();
+
+    const auto BARBUF = DECOBOX.size() * pMonitor->m_scale;
+
+    CBox       titleBarBox = {DECOBOX.x - pMonitor->m_position.x, DECOBOX.y - pMonitor->m_position.y, DECOBOX.w,
+                              DECOBOX.h + ROUNDING * 3 /* to fill the bottom cuz we can't disable rounding there */};
+
+    titleBarBox.translate(PWINDOW->presentation().floatingOffset()).scale(pMonitor->m_scale).round();
+
+    if (titleBarBox.w < 1 || titleBarBox.h < 1)
+        return;
+
+    g_pHyprOpenGL->scissor(ctx, titleBarBox);
+
+    if (ROUNDING) {
+        // the +1 is a shit garbage temp fix until renderRect supports an alpha matte
+        CBox windowBox = {PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT).x + PWINDOW->presentation().floatingOffset().x - pMonitor->m_position.x + 1,
+                          PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT).y + PWINDOW->presentation().floatingOffset().y - pMonitor->m_position.y + 1,
+                          PWINDOW->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT).x - 2, PWINDOW->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT).y - 2};
+
+        if (windowBox.w < 1 || windowBox.h < 1)
+            return;
+
+        // the stencil write mask may have been left at 0 by an earlier pass (e.g. blur),
+        // which would make both the clear and the window cutout below silently do nothing
+        glStencilMask(0xFF);
+        glClearStencil(0);
+        glClear(GL_STENCIL_BUFFER_BIT);
+
+        g_pHyprOpenGL->setCapStatus(GL_STENCIL_TEST, true);
+
+        glStencilFunc(GL_ALWAYS, 1, -1);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+
+        windowBox.translate(WORKSPACEOFFSET).scale(pMonitor->m_scale).round();
+        g_pHyprOpenGL->renderRect(ctx, windowBox, CHyprColor(0, 0, 0, 0),
+                                  CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower()});
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+        glStencilFunc(GL_NOTEQUAL, 1, -1);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    }
+
+    if (SHOULDBLUR)
+        g_pHyprOpenGL->renderRect(
+            ctx, titleBarBox, color,
+            CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower(), .blur = true, .blurA = blurA});
+    else
+        g_pHyprOpenGL->renderRect(ctx, titleBarBox, color,
+                                  CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower()});
+
+    // render title
+    const int  SCALEDTEXTSIZE = std::round(g_pGlobalState->config.barTextSize->value() * pMonitor->m_scale);
+    const auto TITLE          = m_forcedTitle.value_or(PWINDOW->metadata().title());
+    if (ENABLETITLE &&
+        (m_szLastTitle != TITLE || m_bWindowSizeChanged || !m_pTextTex || m_pTextTex->m_texID == 0 || m_bTitleColorChanged || m_iLastScaledTextSize != SCALEDTEXTSIZE)) {
+        m_szLastTitle = TITLE;
+        renderBarTitle(BARBUF, pMonitor->m_scale);
+        m_iLastScaledTextSize = SCALEDTEXTSIZE;
+    }
+
+    if (ROUNDING) {
+        // cleanup stencil
+        glClearStencil(0);
+        glClear(GL_STENCIL_BUFFER_BIT);
+        g_pHyprOpenGL->setCapStatus(GL_STENCIL_TEST, false);
+        glStencilMask(-1);
+        glStencilFunc(GL_ALWAYS, 1, 0xFF);
+    }
+
+    CBox textBox = {titleBarBox.x, titleBarBox.y, BARBUF.x, BARBUF.y};
+
+    // The line between the bar and the window, along the bar's bottom.
+    if (SEPARATOR > 0) {
+        const double S = std::round(SEPARATOR * pMonitor->m_scale);
+        g_pHyprOpenGL->renderRect(ctx, CBox{textBox.x, textBox.y + textBox.h - S, textBox.w, S}, withAlpha(configColor(g_pGlobalState->config.separatorColor->value()), a),
+                                  {});
+    }
+
+    if (ENABLETITLE && m_pTextTex) {
+        const auto BARPADDING       = g_pGlobalState->config.barPadding->value();
+        const auto BARBUTTONPADDING = g_pGlobalState->config.barButtonPadding->value();
+        const auto ALIGN            = g_pGlobalState->config.barTextAlign->value();
+
+        float      buttonSizes = BARBUTTONPADDING;
+        for (auto& b : g_pGlobalState->buttons) {
+            buttonSizes += b.size + BARBUTTONPADDING;
+        }
+
+        const auto scaledBorderSize  = PWINDOW->presentation().borderSize() * pMonitor->m_scale;
+        const auto scaledButtonsSize = buttonSizes * pMonitor->m_scale;
+        const auto scaledBarPadding  = BARPADDING * pMonitor->m_scale;
+        const auto xOffset           = ALIGN == "left" ? std::round(scaledBarPadding + (BUTTONSRIGHT ? 0 : scaledButtonsSize)) :
+                                                         std::round(((BARBUF.x - scaledBorderSize) / 2.0 - m_pTextTex->m_size.x / 2.0));
+        const auto yOffset           = std::round((BARBUF.y - SEPARATOR * pMonitor->m_scale - m_pTextTex->m_size.y) / 2.0);
+        CBox       titleBox          = {textBox.x + xOffset, textBox.y + yOffset, m_pTextTex->m_size.x, m_pTextTex->m_size.y};
+
+        g_pHyprOpenGL->renderTexture(ctx, m_pTextTex, titleBox, {.a = a});
+    }
+
+    renderButtons(ctx, textBox, pMonitor->m_scale, a, presentation);
+    m_bButtonsDirty = false;
+
+    g_pHyprOpenGL->scissor(ctx, nullptr);
+
+    m_bWindowSizeChanged = false;
+    m_bTitleColorChanged = false;
+
+    // dynamic updates change the extents
+    if (m_iLastHeight != HEIGHT) {
+        PWINDOW->layoutTarget()->recalc();
+        m_iLastHeight = HEIGHT;
+    }
+}
+
+eDecorationType CCustardBar::getDecorationType() {
+    return DECORATION_CUSTOM;
+}
+
+void CCustardBar::updateWindow(PHLWINDOW pWindow) {
+    damageEntire();
+}
+
+void CCustardBar::onConfigReloaded() {
+    m_bButtonsDirty      = true;
+    m_bTitleColorChanged = true;
+    m_pTextTex           = nullptr;
+
+    // floating_only may have changed.
+    updateRules();
+
+    g_pDecorationPositioner->repositionDeco(this);
+    damageEntire();
+}
+
+void CCustardBar::damageEntire() {
+    // With room for the buttons' shadows and lift, which reach past the bar.
+    g_pHyprRenderer->damageBox(assignedBoxGlobal().expand(g_pGlobalState->config.buttonShadowOffset->value() + g_pGlobalState->config.buttonShadowRange->value() + 2));
+}
+
+Vector2D CCustardBar::cursorRelativeToBar() {
+    return g_pInputManager->getMouseCoordsInternal() - assignedBoxGlobal().pos();
+}
+
+eDecorationLayer CCustardBar::getDecorationLayer() {
+    return DECORATION_LAYER_UNDER;
+}
+
+uint64_t CCustardBar::getDecorationFlags() {
+    return DECORATION_ALLOWS_MOUSE_INPUT | (g_pGlobalState->config.barPartOfWindow->value() ? DECORATION_PART_OF_MAIN_WINDOW : 0);
+}
+
+CBox CCustardBar::assignedBoxGlobal() {
+    if (!validMapped(m_pWindow))
+        return {};
+
+    CBox box = m_bAssignedBox;
+    box.translate(g_pDecorationPositioner->getEdgeDefinedPoint(DECORATION_EDGE_TOP, m_pWindow.lock()));
+
+    const auto PWORKSPACE      = m_pWindow->m_workspace;
+    const auto WORKSPACEOFFSET = PWORKSPACE && !(m_pWindow->m_state & Desktop::View::WINDOW_STATE_PINNED) ? PWORKSPACE->m_renderOffset->value() : Vector2D();
+
+    return box.translate(WORKSPACEOFFSET);
+}
+
+PHLWINDOW CCustardBar::getOwner() {
+    return m_pWindow.lock();
+}
+
+void CCustardBar::setTitle(std::optional<std::string> title) {
+    m_forcedTitle = std::move(title);
+    damageEntire();
+}
+
+void CCustardBar::updateRules() {
+    const auto PWINDOW              = m_pWindow.lock();
+    if (!PWINDOW)
+        return;
+
+    auto       prevHidden           = m_hidden;
+    auto       prevForcedTitleColor = m_bForcedTitleColor;
+
+    m_bForcedBarColor   = std::nullopt;
+    m_bForcedTitleColor = std::nullopt;
+    m_hidden            = false;
+
+    if (PWINDOW->m_ruleApplicator->m_otherProps.props.contains(g_pGlobalState->nobarRuleIdx))
+        m_hidden = truthy(PWINDOW->m_ruleApplicator->m_otherProps.props.at(g_pGlobalState->nobarRuleIdx)->effect);
+    if (PWINDOW->m_ruleApplicator->m_otherProps.props.contains(g_pGlobalState->barColorRuleIdx))
+        m_bForcedBarColor = CHyprColor(Config::ParserUtils::parseColor(PWINDOW->m_ruleApplicator->m_otherProps.props.at(g_pGlobalState->barColorRuleIdx)->effect).value_or(0));
+    if (PWINDOW->m_ruleApplicator->m_otherProps.props.contains(g_pGlobalState->titleColorRuleIdx))
+        m_bForcedTitleColor = CHyprColor(Config::ParserUtils::parseColor(PWINDOW->m_ruleApplicator->m_otherProps.props.at(g_pGlobalState->titleColorRuleIdx)->effect).value_or(0));
+
+    // Hyprland reads a window's rules again when it floats or tiles, so this
+    // is where a bar comes and goes with floating.
+    if (g_pGlobalState->config.floatingOnly->value() && !PWINDOW->isFloating())
+        m_hidden = true;
+
+    if (prevHidden != m_hidden) {
+        m_hoveredButton = -1;
+        m_pressedButton = -1;
+        g_pDecorationPositioner->repositionDeco(this);
+    }
+    if (prevForcedTitleColor != m_bForcedTitleColor)
+        m_bTitleColorChanged = true;
+}

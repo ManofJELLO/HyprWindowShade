@@ -41,3 +41,19 @@ output = "HyprWindowShade.so"
 build = [
     "make all",
 ]
+
+# Title bars for floating windows, built from hyprbars (see CustardBars/LICENSE):
+#
+#   hyprpm enable CustardBars
+#
+# hyprpm takes this plugin list from the newest manifest and does not read it
+# again after resetting to a pin, so on a Hyprland pinned to a commit from
+# before CustardBars it reports CustardBars as failed to build. HyprWindowShade
+# itself still builds and loads there.
+[CustardBars]
+description = "Title bars for floating windows, with styled buttons, blur and a hard drop shadow"
+authors = ["ManofJELLO"]
+output = "CustardBars/CustardBars.so"
+build = [
+    "make -C CustardBars all",
+]
