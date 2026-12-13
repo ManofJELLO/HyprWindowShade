@@ -29,6 +29,7 @@ downloads it.
 - [Quick start](#quick-start)
 - [Requirements](#requirements) · [Install](#install)
 - [Window shaders](#window-shaders) — [stacking](#stacking) · [fullscreen](#fullscreen) · [fallback rules](#fallback-rules)
+- [Border shaders](#border-shaders) — [directives](#directives) · [pairs](#pairs) · [theme palette](#theme-palette)
 - [Layer shaders](#layer-shaders)
 - [Open and close animations](#open-and-close-animations)
 - [Move and resize animations](#move-and-resize-animations)
@@ -428,6 +429,90 @@ hl.bind("SUPER + W", shade("togglewindowshader", shaders.pixelate))
 ```
 
 ---
+
+## Border shaders
+
+A border shader replaces the window's border with a shader run on the ring
+around it: the canvas is the window plus `border_size` px on every side, the
+window is cut out of it as a hole (one pixel of antialiasing), and where the
+shader doesn't paint, the desktop shows through. Border shaders are written
+against Umbriel's border API, so the community collection's border presets
+port with minimal edits.
+
+### Applying one
+
+```lua
+hl.plugin.HyprWindowShade.activebordershader("/home/USERNAME/.config/hypr/shaders/umbriel/effects/flowering-vine.glsl")
+```
+
+| Function | Arguments | Effect |
+|---|---|---|
+| `bordershader` | `(path\|"clear"\|"none")` | Toggle a border shader on the currently focused window. |
+| `classbordershader` | `(class, path\|"clear"\|"none")` | Border shader on every window matching the class. |
+| `activebordershader` | `(path\|"clear"\|"none")` | Border shader that follows the focused window. |
+| `activewindowshader` | `(path\|"clear"\|"none")` | Window overlay that follows the focused window — the inner half of a [pair](#pairs). |
+
+Border shaders [stack](#stacking) like window shaders do: a window matched by
+all three gets the class shader, then the focus-following one, then its own
+toggle, composited in that order. `activewindowshader` joins the window stack
+above the class and rule layers and below `togglewindowshader`.
+
+Editing the shader file applies live; the plugin re-checks its timestamp and
+recompiles. A shader with a `time` uniform keeps the ring redrawing by itself,
+and only the ring — the window's content and blur are not repainted per frame.
+
+### Directives
+
+A border shader declares what it needs in its comments:
+
+| Directive | Meaning |
+|---|---|
+| `// @border <px>` | Width of the ring the effect needs. While any border shader is assigned, `general:border_size` is the widest ring they declare (never less than your own); your own value comes back when the last one is cleared or its window closes, and is re-read after a config reload. Windows without a border shader keep drawing their native border at your width. Gaps are never touched — the ring paints over the existing spacing. The directive is read when the shader is assigned, not on hot reload. |
+| `// @padding <px>` | Extra transparent space beyond the band, in logical px: the canvas grows, the layout doesn't. |
+| `// @speed <n>` | Multiplies the seconds bound to `umbriel_time`, the way Umbriel does it. Omit it if the shader expects raw seconds. |
+
+Border shaders get Umbriel's API: `umbriel_size`, `umbriel_scale`,
+`umbriel_time`, `umbriel_border_hole`, `umbriel_border_radius`,
+`umbriel_border_distance(uv)`, `umbriel_expand`, `umbriel_palette`,
+`umbriel_palette_at(t)` and `umbriel_sample(uv)` (a synthesized two-pixel rim,
+so effects that mix against the native ring keep their halo).
+
+### Pairs
+
+Umbriel's border presets are pairs: a border effect on the ring outside the
+window plus a window overlay over its content, driven by the same clock. The
+`activewindowshader` function is the inner half of such a pair, and the two
+travel together when the focus changes. For the two halves to agree, the
+overlay has to declare the palette uniforms and use the same
+`umbriel_palette_at()`, and its `// @speed` has to match the border's.
+
+Window shaders that declare them get the border's geometry too:
+`umbriel_border_hole` (always the whole window, `0, 0, 1, 1`),
+`umbriel_border_radius` and `umbriel_corner_radius` (the window's corner
+radius in logical px, the same value the border's hole uses), and
+`umbriel_palette` / `umbriel_palette_count`. `surface_size` is the same
+box the border cuts its hole out of.
+
+### Theme palette
+
+Both the border pass and the window pass read
+`$XDG_CONFIG_HOME/hypr/shaders/umbriel/palette.txt` (`~/.config/…` when
+`XDG_CONFIG_HOME` is unset) — four lines of `r g b a` in
+Umbriel's stop order (`accent_primary`, `accent_secondary`, `warning`,
+`error`). The file is re-read at start, after every config reload and on a
+hot timestamp watch, so a theme tool can rewrite it live. With no file there
+is a built-in fallback palette.
+
+### Known limits
+
+- Hyprland's native band can show under the effect canvas when the effect's
+  art is narrower than the native border.
+- `umbriel_border_distance()` models circular corners. With a
+  `decoration:rounding_power` other than 2, Hyprland's corners are
+  squircles and the two shapes part slightly at the corners.
+- The ring is drawn without colour management, so on an HDR output its
+  colours are not converted.
+- The palette path is fixed; making it configurable would be better.
 
 ## Layer shaders
 
@@ -899,6 +984,10 @@ Lua string.
 | `classshader` | `(class, path\|"clear"\|"none")` | Force a shader on every window matching the class. `clear`/`none` removes it. |
 | `toggleclassshader` | `(class, path)` | Toggle the class shader on/off. |
 | `togglewindowshader` | `(path)` | Toggle a shader on the currently focused window only. Pass `"clear"`/`"none"` to remove. |
+| `bordershader` | `(path\|"clear"\|"none")` | Border shader on the currently focused window. |
+| `classbordershader` | `(class, path\|"clear"\|"none")` | Border shader on every window matching the class. |
+| `activebordershader` | `(path\|"clear"\|"none")` | Border shader that follows the focused window. |
+| `activewindowshader` | `(path\|"clear"\|"none")` | Window overlay that follows the focused window. |
 | `layershader` | `(namespace, path\|"clear"\|"none")` | Force a shader on a layer namespace (e.g. `rofi`, `mpvpaper`). |
 | `togglelayershader` | `(namespace, path)` | Toggle a layer shader on/off. |
 | `layeropenanim` | `(namespace, path[@sec]\|"clear"\|"none")` | One-shot animation when a layer of that namespace appears. |
@@ -949,7 +1038,7 @@ Declare any of these in your fragment shader and the plugin will populate them e
 | `time` | `float` | seconds since plugin start (monotonic) |
 | `plugin_alpha` | `float` | `window->alphaTotal()` for the window being drawn |
 | `resolution` | `vec2` | active monitor pixel size, in the monitor's rotated orientation (1080x2560 for a 2560x1080 panel at 90°) |
-| `surface_size` | `vec2` | the drawn view's own size: the window's logical box, the layer's box, or — for a [close animation](#the-snapshot-covers-the-whole-monitor) — the monitor-sized snapshot texture it is sampling |
+| `surface_size` | `vec2` | the drawn view's own size: the window's surface box in logical px (without its border or shadow), the layer's box, or — for a [close animation](#the-snapshot-covers-the-whole-monitor) — the monitor-sized snapshot texture it is sampling |
 | `mouse` | `vec2` | pointer position in compositor coords |
 | `is_active` | `float` | 1.0 if focused, else 0.0 |
 | `is_floating` | `float` | 1.0 if floating, else 0.0 |
@@ -964,7 +1053,7 @@ Declare any of these in your fragment shader and the plugin will populate them e
 | `move_delta` | `vec2` | whole trip vector, `goal - start`; 0 when not moving |
 | `move_remaining` | `vec2` | distance still to travel |
 | `size_delta` | `vec2` | whole resize vector; 0 when not resizing |
-| `window_box` | `vec4` | the window's own box `(x, y, w, h)` in global logical coords; `(0,0,0,0)` for a layer or a close animation |
+| `window_box` | `vec4` | the window's own surface box `(x, y, w, h)` in global logical coords, without border or shadow; `(0,0,0,0)` for a layer or a close animation |
 | `window_rect` | `vec4` | where the drawn view sits inside the texture being sampled, normalised `(x, y, w, h)`. `(0,0,1,1)` for windows, layers and subsurfaces; the view's former sub-rect for a [close animation](#the-snapshot-covers-the-whole-monitor), correct at every monitor rotation |
 | `is_moving` | `float` | 1.0 while the position is animating |
 | `is_resizing` | `float` | 1.0 while the size is animating |

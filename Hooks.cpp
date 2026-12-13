@@ -6,8 +6,13 @@
 #include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <hyprutils/utils/ScopeGuard.hpp>
 #include <string_view>
+#include <sys/stat.h>
 
 #include <cstdio>
+
+// Defined with the border hook at the end of this file; hkUseShader binds the
+// same palette for window-pass shaders.
+static void bindThemePalette(GLint countLoc, GLint paletteLoc);
 
 // --- ACTIVE RENDER CONTEXT ---
 // Plain globals, not thread_local — see the note in Globals.hpp. A thread_local
@@ -80,6 +85,11 @@ static const std::string* resolveShaderPath(const PHLWINDOW& pWindow, const PHLL
 
         if (auto it = g_mWindowManualShaders.find(rawWin); it != g_mWindowManualShaders.end())
             return &it->second;
+
+        // The focus-following overlay ranks right below the explicit toggle,
+        // the same place it takes in the stack.
+        if (!g_sActiveWindowShader.empty() && Desktop::focusState()->isWindowActive(pWindow))
+            return &g_sActiveWindowShader;
 
         if (auto it = g_mWindowRuleShaders.find(rawWin); it != g_mWindowRuleShaders.end()) {
             const auto& state      = it->second;
@@ -946,6 +956,10 @@ static int collectBaseLayers(const PHLWINDOW& pWindow, const PHLLS& pLS, const s
             } else {
                 if (classShader)                                out[n++] = classShader;
                 if (!state.fallback.empty())                    out[n++] = &state.fallback;
+                // Active-focus overlay: composites below the imperative toggle
+                // and above the class and rule layers — the same order the
+                // active border shader takes in the ring pass.
+                if (isActive && !g_sActiveWindowShader.empty())  out[n++] = &g_sActiveWindowShader;
                 if (manualShader)                               out[n++] = manualShader;
                 if (isFloating)  { if (!state.floating.empty())  out[n++] = &state.floating; }
                 else             { if (!state.tiled.empty())     out[n++] = &state.tiled; }
@@ -957,6 +971,8 @@ static int collectBaseLayers(const PHLWINDOW& pWindow, const PHLLS& pLS, const s
             // No rules at all, so there is nothing to opt this window into
             // being shaded while fullscreen — and opting in is the only way.
             if (classShader)                                    out[n++] = classShader;
+            if (!g_sActiveWindowShader.empty() &&
+                Desktop::focusState()->isWindowActive(pWindow)) out[n++] = &g_sActiveWindowShader;
             if (manualShader)                                   out[n++] = manualShader;
         }
 
@@ -1608,7 +1624,7 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             const float t = std::chrono::duration_cast<std::chrono::duration<float>>(
                                 std::chrono::steady_clock::now() - g_pluginStartTime)
                                 .count();
-            glUniform1f(activeEntry->timeLoc, t);
+            glUniform1f(activeEntry->timeLoc, t * activeEntry->timeSpeed);
         }
         if (activeEntry->alphaLoc >= 0) {
             // Offscreen stages always render fully opaque. Window opacity is a
@@ -1633,8 +1649,15 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             // supported way to read a window's logical geometry.
             Vector2D sz(0, 0);
             if (contextWindow) {
-                if (const auto box = contextWindow->logicalBox())
-                    sz = box->size();
+                // The window's own (animated) surface box, not logicalBox():
+                // logicalBox is the full bounding box WITH border and shadow
+                // extents (the whole monitor under dim_around), while the
+                // texture this shader draws spans the surface alone. The border
+                // pass's hole is this same box, so paired border/window effects
+                // lay their art out against identical geometry.
+                // getWindowMainSurfaceBox rather than surfaceLogicalBox: the
+                // latter returns nothing for windows that don't accept input.
+                sz = contextWindow->getWindowMainSurfaceBox().size();
             }
             // A layer surface and a close animation's snapshot both arrive with
             // no window, and used to leave this at (0,0). Any shader converting
@@ -1658,6 +1681,29 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             // their parent window's box above; that is what lets a shader build
             // one coherent field across a window instead of per-surface.
             glUniform2f(activeEntry->surfaceSizeLoc, (float)sz.x, (float)sz.y);
+        }
+        if (activeEntry->paletteCountLoc >= 0 || activeEntry->paletteLoc >= 0)
+            bindThemePalette(activeEntry->paletteCountLoc, activeEntry->paletteLoc);
+        if (activeEntry->radiusLoc >= 0 || activeEntry->holeLoc >= 0 || activeEntry->cornerRadiusLoc >= 0) {
+            // Paired-overlay geometry: the window itself is the hole (full
+            // 0..1), and the corner radius is the window's own rounding in
+            // logical px — presentation().rounding(), the value the border
+            // pass's hole uses. Not g_pCurrentRound: Hyprland clips the surface
+            // one device px tighter than that ("to fix a border issue"), which
+            // left paired art a pixel off the border's at every corner. A
+            // surface drawn unrounded (fullscreen, a no-rounding rule, a
+            // subsurface) reports 0.
+            float r = 0.0f;
+            if (g_pCurrentRound > 0.0f) {
+                if (contextWindow)
+                    r = contextWindow->presentation().rounding();
+                else if (g_pCurrentRenderCtx)
+                    if (auto mon = g_pCurrentRenderCtx->m_data.pMonitor.lock())
+                        r = g_pCurrentRound / mon->m_scale;
+            }
+            if (activeEntry->holeLoc >= 0)         glUniform4f(activeEntry->holeLoc, 0.0f, 0.0f, 1.0f, 1.0f);
+            if (activeEntry->radiusLoc >= 0)       glUniform4f(activeEntry->radiusLoc, r, r, r, r);
+            if (activeEntry->cornerRadiusLoc >= 0) glUniform4f(activeEntry->cornerRadiusLoc, r, r, r, r);
         }
         if (activeEntry->mouseLoc >= 0 && Pointer::mgr()) {
             const Vector2D p = Pointer::mgr()->position();
@@ -1768,11 +1814,12 @@ Hyprutils::Memory::CWeakPointer<CShader> hkUseShader(CHyprOpenGLImpl* thisptr, H
             // driven off v_texcoord alone deforms each subsurface about its own
             // centre and tears the window apart; this is what lets a shader
             // build one field across the whole thing.
+            // The surface box, the same one surface_size reports: logicalBox()
+            // would add border and shadow extents (the whole monitor under
+            // dim_around), which is not "the window's own box".
             CBox b;
-            if (contextWindow) {
-                if (const auto lb = contextWindow->logicalBox())
-                    b = *lb;
-            }
+            if (contextWindow)
+                b = contextWindow->getWindowMainSurfaceBox();
             glUniform4f(activeEntry->windowBoxLoc, (float)b.x, (float)b.y, (float)b.w, (float)b.h);
         }
         if (activeEntry->windowRectLoc >= 0) {
@@ -2495,4 +2542,276 @@ void applyShaderRulesSafe(PHLWINDOW pWindow) {
     } else {
         g_mWindowRuleShaders.erase(rawWin);
     }
+}
+
+// --- THEME PALETTE BINDING (shared by the border and window passes) ---------
+// Re-stats the palette file with a light throttle so a theme tool can rewrite
+// it live; missing or malformed file -> built-in fallback. Both passes bind
+// the same 4 stops (Umbriel's order: accent_primary, accent_secondary,
+// warning, error) so paired border/overlay effects stay in phase.
+static void bindThemePalette(GLint countLoc, GLint paletteLoc) {
+    static const float fallback[16] = {0.07f, 0.12f, 0.19f, 1.0f, 0.45f, 0.95f, 1.0f, 1.0f,
+                                       0.25f, 0.70f, 0.95f, 1.0f, 0.60f, 0.92f, 1.0f, 1.0f};
+    // Nanosecond mtime plus size: a tool that truncates and rewrites the file
+    // within one second must still read as two changes.
+    struct SFileSig {
+        time_t sec  = 0;
+        long   nsec = 0;
+        off_t  size = -1;
+        bool   operator==(const SFileSig&) const = default;
+    };
+    static std::chrono::steady_clock::time_point s_paletteStat{};
+    static SFileSig                              s_paletteSig;
+    const auto                                   now            = std::chrono::steady_clock::now();
+    if (now - s_paletteStat > std::chrono::milliseconds(400)) {
+        s_paletteStat = now;
+        struct stat st {};
+        if (::stat(themePalettePath().c_str(), &st) == 0) {
+            const SFileSig sig{st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_size};
+            if (sig != s_paletteSig) {
+                s_paletteSig = sig;
+                loadThemePaletteFile(); // a malformed file falls back too
+            }
+        } else if (g_themePaletteLoaded) {
+            s_paletteSig         = {};
+            g_themePaletteLoaded = false; // file gone: back to fallback
+        }
+    }
+    // Count must be 4: with 0 umbriel_palette_at returns the wrapper's
+    // hard-coded colour and ignores the bound palette.
+    if (countLoc >= 0)
+        glUniform1i(countLoc, 4);
+    if (paletteLoc >= 0)
+        glUniform4fv(paletteLoc, 4, g_themePaletteLoaded ? g_themePalette : fallback);
+}
+
+// --- BORDER PASS HOOK (Umbriel-style ring pass) ---
+// CGLElementRenderer::draw(CRenderContext, CBorderPassElement, CRegion) draws
+// every border ring. For a window with border shaders, the native ring is
+// replaced by those shaders running over the same ring canvas. Every other
+// window gets Hyprland's own draw — at the user's border width, even while a
+// `// @border` directive has raised general:border_size for the shaded ones.
+typedef void (*TBorderDraw)(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CBorderPassElement> element, const CRegion& damage);
+
+inline constexpr int MAX_BORDER_STAGES = 3; // class + active-focus + per-window
+
+// Every border shader that applies to this window, bottom first. Border
+// shaders stack the way window shaders do: the class shader goes down first,
+// the active-focus effect over it, the per-window toggle on top. Pointers are
+// borrowed from the maps and must not outlive this frame.
+static int collectBorderShaders(const PHLWINDOW& pWindow, const std::string* out[MAX_BORDER_STAGES]) {
+    int                     n      = 0;
+    Desktop::View::CWindow* rawWin = pWindow.get();
+    if (!g_mWindowClassBorderShaderMap.empty()) {
+        auto classIt = g_mWindowClassBorderShaderMap.find(rawWin->metadata().initialAppID());
+        if (classIt == g_mWindowClassBorderShaderMap.end())
+            classIt = g_mWindowClassBorderShaderMap.find(rawWin->metadata().appID());
+        if (classIt != g_mWindowClassBorderShaderMap.end())
+            out[n++] = &classIt->second;
+    }
+    if (!g_sActiveBorderShader.empty() && Desktop::focusState()->isWindowActive(pWindow))
+        out[n++] = &g_sActiveBorderShader;
+    if (auto it = g_mWindowBorderShaders.find(rawWin); it != g_mWindowBorderShaders.end())
+        out[n++] = &it->second;
+    return n;
+}
+
+// Hyprland's own border draw. While the plugin has raised general:border_size,
+// a window without a border shader would otherwise grow a native ring at the
+// effect's width; draw it at the user's width instead (nothing, if that is 0).
+// A window whose border width comes from a rule doesn't match the override and
+// is drawn untouched.
+static void drawNativeBorder(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CBorderPassElement> element, const CRegion& damage) {
+    const auto original = (TBorderDraw)g_pBorderDrawHook->m_original;
+    CBorderPassElement* elem     = element.get();
+    if (!elem || g_iBorderSizeOverride <= 0 || elem->m_data.borderSize != g_iBorderSizeOverride || g_iUserBorderSize == g_iBorderSizeOverride) {
+        original(thisptr, ctx, element, damage);
+        return;
+    }
+    if (g_iUserBorderSize <= 0)
+        return;
+
+    // Same arithmetic CHyprBorderDecoration::draw uses for the outer radius,
+    // applied to the width difference.
+    auto&      d          = elem->m_data;
+    const int  savedSize  = d.borderSize;
+    const int  savedOuter = d.outerRound;
+    const auto mon        = ctx.m_data.pMonitor.lock();
+    if (d.outerRound != -1) {
+        const double corr = (M_SQRT2 - 1) * std::max(2.0 - d.roundingPower, 0.0);
+        d.outerRound      = std::round(d.outerRound - (savedSize - g_iUserBorderSize) * (1.0 - corr) * (mon ? mon->m_scale : 1.0));
+    }
+    d.borderSize = g_iUserBorderSize;
+    original(thisptr, ctx, element, damage);
+    d.borderSize = savedSize;
+    d.outerRound = savedOuter;
+}
+
+// The ring box last damaged per window and monitor, so a canvas that moves
+// (padding reaches past the decoration extents Hyprland damages on its own)
+// leaves no trail. Keyed per monitor too: a window spanning two monitors at
+// different scales rounds to two slightly different boxes, and comparing those
+// against each other would read as movement every frame and never settle.
+static std::map<std::pair<Desktop::View::CWindow*, Monitor::CMonitor*>, CBox> g_mLastRingDamage;
+
+void releaseBorderRings(Desktop::View::CWindow* rawWin) {
+    std::erase_if(g_mLastRingDamage, [rawWin](const auto& kv) {
+        if (rawWin && kv.first.first != rawWin)
+            return false;
+        // The canvas can reach past the decoration extents damageWindow
+        // covers; repaint where it last was so a padded glow can't linger.
+        g_pHyprRenderer->damageBox(kv.second);
+        return true;
+    });
+}
+
+void hkBorderDraw(void* thisptr, Render::CRenderContext& ctx, Hyprutils::Memory::CWeakPointer<CBorderPassElement> element, const CRegion& damage) {
+    // Fast path: no border shader anywhere.
+    if (g_mWindowBorderShaders.empty() && g_mWindowClassBorderShaderMap.empty() && g_sActiveBorderShader.empty()) {
+        drawNativeBorder(thisptr, ctx, element, damage);
+        return;
+    }
+
+    CBorderPassElement* elem = element.get();
+    // Same weak-over-unique rule as hkGLDrawTex: borrow, never lock the element.
+    PHLWINDOW pWindow;
+    if (elem)
+        pWindow = elem->m_data.window.lock();
+
+    const std::string* paths[MAX_BORDER_STAGES];
+    const int          nPaths = pWindow ? collectBorderShaders(pWindow, paths) : 0;
+
+    CompiledShader*    stages[MAX_BORDER_STAGES];
+    int                nStages = 0;
+    for (int i = 0; i < nPaths; ++i)
+        if (CompiledShader* cs = getOrCompileBorderShader(*paths[i]))
+            stages[nStages++] = cs;
+
+    // Nothing compiled (or nothing assigned): the native ring stays.
+    if (nStages == 0) {
+        drawNativeBorder(thisptr, ctx, element, damage);
+        return;
+    }
+
+    auto& R = ctx.m_data;
+    if (R.damage.empty())
+        return;
+
+    const auto  mon   = R.pMonitor.lock();
+    if (!mon)
+        return;
+    const float scale = mon->m_scale;
+    const float zoom  = R.renderModif.combinedScale();
+
+    CBox innerBox = elem->m_data.box;
+    R.renderModif.applyToBox(innerBox);
+
+    const int scaledBorderSize = std::round(std::round(elem->m_data.borderSize * scale) * zoom);
+    if (scaledBorderSize < 1)
+        return;
+
+    const int roundPx = elem->m_data.round + (elem->m_data.round == 0 ? 0 : scaledBorderSize);
+
+    // The hole's logical size is the window's own animated surface box — the
+    // box the window pass binds as surface_size, so paired effects agree even
+    // at fractional scales where innerBox/scale is off by a rounding pixel.
+    const Vector2D winLogical = pWindow->getWindowMainSurfaceBox().size();
+
+    const bool savedBlend = Render::GL::g_pHyprOpenGL->blendEnabled();
+    Render::GL::g_pHyprOpenGL->blend(true);
+
+    bool anyTime    = false;
+    CBox damageRing = {};
+    for (int s = 0; s < nStages; ++s) {
+        CompiledShader* cs = stages[s];
+
+        // `// @padding` is logical px, scaled exactly like the border width.
+        const int padDev = std::round(std::round(cs->paddingPx * scale) * zoom);
+        CBox      newBox = innerBox;
+        newBox.x -= scaledBorderSize + padDev;
+        newBox.y -= scaledBorderSize + padDev;
+        newBox.width += 2 * (scaledBorderSize + padDev);
+        newBox.height += 2 * (scaledBorderSize + padDev);
+        if (newBox.width * newBox.height > damageRing.width * damageRing.height)
+            damageRing = newBox;
+
+        const auto& glMatrix = g_pHyprRenderer->projectBoxToTarget(ctx, newBox);
+
+        // hkUseShader must not push window-shader uniforms into this program;
+        // the ring pushes its own below.
+        CompiledShader* savedEntry = g_pCurrentCompiledShader;
+        g_pCurrentCompiledShader   = nullptr;
+        Render::GL::g_pHyprOpenGL->useShader(cs->shader);
+        g_pCurrentCompiledShader = savedEntry;
+
+        // Geometry in LOGICAL px, independent of any render zoom: the canvas is
+        // the window plus border and padding on every side.
+        const float thickLogical = (float)(elem->m_data.borderSize + cs->paddingPx);
+        const float logicalW     = winLogical.x + 2.0f * thickLogical;
+        const float logicalH     = winLogical.y + 2.0f * thickLogical;
+        const float holeX = thickLogical / logicalW, holeY = thickLogical / logicalH;
+
+        cs->shader->setUniformMatrix3fv(SHADER_PROJ, 1, GL_TRUE, glMatrix.getMatrix());
+        if (cs->timeLoc >= 0) {
+            const float t = std::chrono::duration_cast<std::chrono::duration<float>>(std::chrono::steady_clock::now() - g_pluginStartTime).count();
+            glUniform1f(cs->timeLoc, t * cs->timeSpeed);
+        }
+        if (cs->seedLoc >= 0)
+            glUniform1f(cs->seedLoc, animSeedFor(pWindow.get()));
+        if (cs->alphaLoc >= 0)
+            glUniform1f(cs->alphaLoc, elem->m_data.a);
+        if (cs->surfaceSizeLoc >= 0)
+            glUniform2f(cs->surfaceSizeLoc, logicalW, logicalH);
+        if (cs->holeLoc >= 0)
+            glUniform4f(cs->holeLoc, holeX, holeY, 1.0f - 2.0f * holeX, 1.0f - 2.0f * holeY);
+        if (cs->radiusLoc >= 0) {
+            // The HOLE radius (the window's own rounding, the contour the art
+            // follows), in logical px — the same value the window pass binds.
+            const float r = elem->m_data.round / scale;
+            glUniform4f(cs->radiusLoc, r, r, r, r);
+        }
+        if (cs->scaleLoc >= 0)
+            glUniform1f(cs->scaleLoc, scale);
+        if (cs->expandLoc >= 0)
+            glUniform2f(cs->expandLoc, cs->paddingPx / logicalW, cs->paddingPx / logicalH);
+        if (cs->paletteCountLoc >= 0 || cs->paletteLoc >= 0)
+            bindThemePalette(cs->paletteCountLoc, cs->paletteLoc);
+        anyTime = anyTime || cs->usesTime;
+
+        glBindVertexArray(cs->shader->getUniformLocation(SHADER_SHADER_VAO));
+
+        // Same draw region as the native border: never the window interior.
+        CRegion borderRegion = R.damage.copy().intersect(newBox);
+        borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - roundPx));
+        if (R.clipBox.width != 0 && R.clipBox.height != 0)
+            borderRegion.intersect(R.clipBox);
+
+        if (!borderRegion.empty()) {
+            borderRegion.forEachRect([&ctx](const auto& RECT) {
+                Render::GL::g_pHyprOpenGL->scissor(ctx, &RECT, ctx.m_data.transformDamage);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            });
+        }
+        glBindVertexArray(0);
+    }
+
+    Render::GL::g_pHyprOpenGL->blend(savedBlend);
+
+    // Damage only the ring, never the whole window (that would repaint its
+    // content and blur every frame for a change that lives in the border).
+    // The ring box is monitor-local device px; damageBox wants global logical.
+    // A `time` shader damages its ring every frame to keep animating. Any
+    // canvas damages itself once when it first appears (padding beyond the
+    // window's own damage would otherwise wait for an unrelated repaint), and
+    // where it was last frame when it moved, which stops once the window does.
+    // releaseBorderRings forgets a window when its border shaders go away.
+    CBox dmg = damageRing;
+    dmg.scale(1.0 / scale).translate(mon->m_position).expand(2);
+    auto [it, inserted] = g_mLastRingDamage.try_emplace({pWindow.get(), mon.get()}, dmg);
+    const bool moved    = !inserted && it->second != dmg;
+    if (moved)
+        g_pHyprRenderer->damageBox(it->second);
+    if (anyTime || moved || inserted)
+        g_pHyprRenderer->damageBox(dmg);
+    it->second = dmg;
 }
