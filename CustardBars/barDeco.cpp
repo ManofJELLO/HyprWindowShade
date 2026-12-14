@@ -611,6 +611,12 @@ void CCustardBar::draw(Render::CRenderContext& ctx, PHLMONITOR monitor, const fl
         g_pDecorationPositioner->repositionDeco(this);
     }
 
+    // Whether floating-only keeps this bar away, checked as it is drawn: a
+    // window can map, and the config be read, in either order as the plugin
+    // loads, and no event is sure to come after both.
+    if (const auto W = m_pWindow.lock(); W && floatHidden(W) != m_bFloatHidden)
+        updateRules();
+
     if (m_hidden || !validMapped(m_pWindow) || !ENABLED)
         return;
 
@@ -843,6 +849,10 @@ void CCustardBar::setTitle(std::optional<std::string> title) {
     damageEntire();
 }
 
+bool CCustardBar::floatHidden(PHLWINDOW window) {
+    return g_pGlobalState->config.floatingOnly->value() && !window->isFloating();
+}
+
 void CCustardBar::updateRules() {
     const auto PWINDOW              = m_pWindow.lock();
     if (!PWINDOW)
@@ -864,7 +874,8 @@ void CCustardBar::updateRules() {
 
     // Hyprland reads a window's rules again when it floats or tiles, so this
     // is where a bar comes and goes with floating.
-    if (g_pGlobalState->config.floatingOnly->value() && !PWINDOW->isFloating())
+    m_bFloatHidden = floatHidden(PWINDOW);
+    if (m_bFloatHidden)
         m_hidden = true;
 
     if (prevHidden != m_hidden) {

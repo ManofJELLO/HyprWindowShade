@@ -84,6 +84,8 @@ class CCustardBar : public IHyprWindowDecoration {
     bool                       m_bBarHovered        = false;
     bool                       m_bLastEnabledState  = false;
     bool                       m_bWindowHasFocus    = false;
+    // Whether floating-only hid the bar when the rules were last read.
+    bool                       m_bFloatHidden       = false;
     std::optional<CHyprColor>  m_bForcedBarColor;
     std::optional<CHyprColor>  m_bForcedTitleColor;
     std::optional<std::string> m_forcedTitle;
@@ -103,6 +105,7 @@ class CCustardBar : public IHyprWindowDecoration {
     void renderButtons(Render::CRenderContext& ctx, const CBox& barBox, const float scale, const float a, const Render::SWindowRenderPresentation& presentation);
     SP<Render::ITexture> iconTexture(SCustardButton& button, bool active, float scale, const CHyprColor& color);
     bool                 buttonActive(const SCustardButton& button);
+    static bool          floatHidden(PHLWINDOW window);
 
     std::vector<SSlot>   buttonSlots(double barWidth);
     int                  buttonAt(const Vector2D& coords);
