@@ -16,13 +16,17 @@ CustardBars began as [hyprbars](https://github.com/hyprwm/hyprland-plugins)
   unfocused window's bar matches its body.
 - An unfocused window's bar dims with it (`decoration:dim_inactive`), by the
   same amount as the window, unless `dim_with_window` is off or a `no_dim`
-  rule keeps the window bright. Hyprland itself dims only the window's own
-  pixels, never its decorations.
+  rule keeps the window bright. Hyprland itself dims the window and the blur
+  behind it, never its decorations; a see-through bar's blur is dimmed too, so
+  it goes on matching a see-through window.
 - Buttons can show a PNG, tinted in the button's foreground color, or a
   second icon while the window is maximized, floating, fullscreen or pinned.
 - A button acts when the mouse is released over it, so a press can be taken
   back by moving off the button first. It shows when it is under the pointer
-  and when it is held down.
+  and when it is held down. Only the left button presses buttons and drags, and
+  a bind of yours on a mouse button (SUPER and drag, say) works over the bar.
+- A bar that is not drawn takes no clicks: on an undecorated or fullscreen
+  window, or behind a lock screen.
 - Buttons can have a border, a corner radius, and a hard or soft shadow.
 - A bar can have a separator line, and its window a hard drop shadow.
 

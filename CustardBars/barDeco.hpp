@@ -57,8 +57,8 @@ class CCustardBar : public IHyprWindowDecoration {
     void                               setTitle(std::optional<std::string> title);
     void                               onConfigReloaded();
 
-    // Whether the bar is drawn: enabled, not ruled out, and on a floating
-    // window when bars are for floating windows only.
+    // Whether the bar is drawn: enabled, not ruled out, and on a window that
+    // has one (see keptAway). What is not drawn takes no input either.
     bool                               shown();
 
     CBox                               assignedBoxGlobal();
@@ -86,8 +86,8 @@ class CCustardBar : public IHyprWindowDecoration {
     bool                       m_bBarHovered        = false;
     bool                       m_bLastEnabledState  = false;
     bool                       m_bWindowHasFocus    = false;
-    // Whether floating-only hid the bar when the rules were last read.
-    bool                       m_bFloatHidden       = false;
+    // Whether the window was one without a bar when the rules were last read.
+    bool                       m_bKeptAway          = false;
     std::optional<CHyprColor>  m_bForcedBarColor;
     std::optional<CHyprColor>  m_bForcedTitleColor;
     std::optional<std::string> m_forcedTitle;
@@ -119,12 +119,18 @@ class CCustardBar : public IHyprWindowDecoration {
     SP<Render::ITexture> iconTexture(size_t index, bool active, float scale, const CHyprColor& color);
     static float         lightKept(PHLWINDOW window);
     bool                 buttonActive(const SCustardButton& button);
-    static bool          floatHidden(PHLWINDOW window);
+    // Whether the window has no bar to draw, whatever the rules of the bar's
+    // own say: tiled under floating_only, undecorated, or fullscreen.
+    static bool          keptAway(PHLWINDOW window);
 
     std::vector<SSlot>   buttonSlots(double barWidth);
     int                  buttonAt(const Vector2D& coords);
 
-    bool                 inputIsValid();
+    // Whether a press or a pointer at `pos`, in the layout's coordinates, is
+    // this window's bar's to take.
+    bool                 inputIsValid(const Vector2D& pos);
+    // Whether a bind of the user's takes this mouse button as it is pressed now.
+    static bool          boundElsewhere(uint32_t button);
     void                 onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e);
     void                 onTouchDown(Event::SCallbackInfo& info, ITouch::SDownEvent e);
     void                 onTouchUp(Event::SCallbackInfo& info, ITouch::SUpEvent e);
@@ -135,6 +141,8 @@ class CCustardBar : public IHyprWindowDecoration {
     void                 handleUpEvent(Event::SCallbackInfo& info);
     bool                 startTopEdgeResize(Event::SCallbackInfo& info, PHLWINDOW window, const Vector2D& coords);
     void                 handleMovement();
+    void                 endDrag();
+    Vector2D             touchPosition(const Vector2D& pos);
 
     CHyprSignalListener  m_pMouseButtonCallback;
     CHyprSignalListener  m_pTouchDownCallback;
@@ -151,6 +159,18 @@ class CCustardBar : public IHyprWindowDecoration {
     bool                 m_bDragPending   = false;
     bool                 m_bCancelledDown = false;
     int                  m_touchId        = 0;
+
+    // Buttons other than the left one pressed on the bar, whose releases are
+    // kept from the window as their presses were.
+    std::vector<uint32_t> m_swallowed;
+
+    // A touch: the monitor it is on and where it began. And its drag: where
+    // the pointer was then, and what it did to the window that its end undoes.
+    PHLMONITORREF        m_touchMonitor;
+    Vector2D             m_touchFrom;
+    Vector2D             m_pointerFrom;
+    bool                 m_touchFloated   = false;
+    bool                 m_touchPinned    = false;
 
     // for dynamic updates
     int m_iLastHeight = 0;

@@ -11,6 +11,7 @@
 #include <hyprland/src/helpers/MiscFunctions.hpp>
 #include <hyprland/src/keybinds/Manager.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
+#include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/render/Renderer.hpp>
@@ -28,6 +29,7 @@
 #include <hyprland/src/state/MonitorState.hpp>
 
 #include <cairo/cairo.h>
+#include <linux/input-event-codes.h>
 
 #include "globals.hpp"
 #include "BarPassElement.hpp"
@@ -48,11 +50,19 @@ static CHyprColor withAlpha(CHyprColor c, float a) {
 }
 
 // A color as Hyprland dims a window's own pixels: darker, as see-through as before.
-static CHyprColor dimmed(CHyprColor c, float light) {
-    c.r *= light;
-    c.g *= light;
-    c.b *= light;
-    return c;
+// Made anew rather than changed in place: a color keeps its OkLab form beside
+// its RGB, and gradients are drawn from that.
+static CHyprColor dimmed(const CHyprColor& c, float light) {
+    return CHyprColor(sc<float>(c.r * light), sc<float>(c.g * light), sc<float>(c.b * light), sc<float>(c.a));
+}
+
+// `over` laid on black of alpha `veil`, as one color.
+static CHyprColor overBlack(const CHyprColor& over, float veil) {
+    const double A = 1.0 - (1.0 - veil) * (1.0 - over.a);
+    if (A <= 0.0)
+        return over;
+    const double K = over.a / A;
+    return CHyprColor(sc<float>(over.r * K), sc<float>(over.g * K), sc<float>(over.b * K), sc<float>(A));
 }
 
 static Config::CGradientValueData dimmedGradient(CHyprColor c, float light) {
@@ -84,7 +94,7 @@ CCustardBar::~CCustardBar() {
 }
 
 bool CCustardBar::shown() {
-    return !m_hidden && g_pGlobalState->config.enabled->value() && validMapped(m_pWindow);
+    return !m_hidden && g_pGlobalState->config.enabled->value() && validMapped(m_pWindow) && !keptAway(m_pWindow.lock());
 }
 
 SDecorationPositioningInfo CCustardBar::getPositioningInfo() {
@@ -112,22 +122,28 @@ std::string CCustardBar::getDisplayName() {
     return NAME;
 }
 
-bool CCustardBar::inputIsValid() {
-    if (!g_pGlobalState->config.enabled->value() || m_hidden)
+bool CCustardBar::inputIsValid(const Vector2D& pos) {
+    if (!shown())
+        return false;
+
+    // These events come before Hyprland looks at the lock, so a bar under a
+    // lock screen would still take its clicks.
+    if (g_pSessionLockManager->isSessionLocked())
         return false;
 
     if (g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(m_pWindow->wlSurface()->resource()))
         return false;
 
-    const auto MOUSE    = g_pInputManager->getMouseCoordsInternal();
-    auto       PMONITOR = Desktop::focusState()->monitor();
+    auto PMONITOR = State::monitorState()->query().vec(pos).run();
+    if (!PMONITOR)
+        PMONITOR = Desktop::focusState()->monitor();
 
     if (!PMONITOR)
         return false;
 
     Desktop::CViewHitTester hitTester{*Desktop::viewState()};
 
-    const auto              WINDOWATCURSOR = hitTester.windowAt(MOUSE, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
+    const auto              WINDOWATCURSOR = hitTester.windowAt(pos, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING);
 
     auto                    focusState = Desktop::focusState();
     auto                    window     = focusState->window();
@@ -141,12 +157,12 @@ bool CCustardBar::inputIsValid() {
     Vector2D surfaceCoords;
 
     // Check Top Layer
-    hitTester.layerSurfaceAt(MOUSE, &PMONITOR->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_TOP], &surfaceCoords, &foundSurface);
+    hitTester.layerSurfaceAt(pos, &PMONITOR->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_TOP], &surfaceCoords, &foundSurface);
     if (foundSurface)
         return false;
 
     // Check Overlay Layer
-    hitTester.layerSurfaceAt(MOUSE, &PMONITOR->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY], &surfaceCoords, &foundSurface);
+    hitTester.layerSurfaceAt(pos, &PMONITOR->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY], &surfaceCoords, &foundSurface);
     if (foundSurface)
         return false;
 
@@ -154,27 +170,84 @@ bool CCustardBar::inputIsValid() {
 }
 
 void CCustardBar::onMouseButton(Event::SCallbackInfo& info, IPointer::SButtonEvent e) {
-    if (e.state != WL_POINTER_BUTTON_STATE_PRESSED) {
+    const bool PRESSED = e.state == WL_POINTER_BUTTON_STATE_PRESSED;
+
+    // The left button alone presses buttons and drags. Another one pressed on
+    // the bar does nothing there, and is kept from the window under it.
+    if (e.button != BTN_LEFT) {
+        if (!PRESSED) {
+            if (std::erase(m_swallowed, e.button) > 0)
+                info.cancelled = true;
+            return;
+        }
+
+        const auto COORDS = cursorRelativeToBar();
+        if (!inputIsValid(g_pInputManager->getMouseCoordsInternal()) || !VECINRECT(COORDS, 0, 0, assignedBoxGlobal().w, assignedBoxGlobal().h) ||
+            m_pWindow->hasPopupAt(g_pInputManager->getMouseCoordsInternal()) || boundElsewhere(e.button))
+            return;
+
+        m_swallowed.push_back(e.button);
+        info.cancelled = true;
+        return;
+    }
+
+    if (!PRESSED) {
         // The release belongs to the bar that took the press, wherever the
         // pointer is now: one let go off the bar still ends its drag, and
         // still has to be kept from the window.
-        if (m_bCancelledDown || m_bDraggingThis || m_pressedButton >= 0)
+        if (!m_bTouchEv && (m_bCancelledDown || m_bDraggingThis || m_pressedButton >= 0))
             handleUpEvent(info);
         return;
     }
 
-    if (!inputIsValid())
+    if (!inputIsValid(g_pInputManager->getMouseCoordsInternal()) || boundElsewhere(e.button))
         return;
 
     handleDownEvent(info, std::nullopt);
 }
 
+// This event comes before Hyprland's binds. One for dragging or resizing a
+// window (SUPER and a button, as a rule) is meant for its title bar as well,
+// so a press that has one is left to it.
+bool CCustardBar::boundElsewhere(uint32_t button) {
+    const auto&                       MGR  = Keybinds::mgr();
+    const Keybinds::SResolvedKey      KEY  = {.event = "mouse:" + std::to_string(button)};
+    const auto                        MODS = g_pInputManager->getModsFromAllKBs();
+    const std::array                  HELD = {KEY};
+    const Keybinds::SBindEventContext CTX  = {
+         .heldKeys         = HELD,
+         .trigger          = KEY,
+         .modifiersNow     = MODS,
+         .modifiersAtPress = MODS,
+         .pressed          = true,
+         .submap           = std::string{MGR->currentSubmap()},
+    };
+
+    return std::ranges::any_of(MGR->registry().binds(), [&CTX](const auto& bind) {
+        return bind->enabled() && !bind->hasFlag(Keybinds::BIND_FLAG_NON_CONSUMING) && !bind->hasFlag(Keybinds::BIND_FLAG_CATCH_ALL) &&
+            bind->matches(CTX) != Keybinds::BIND_MATCH_NONE;
+    });
+}
+
 void CCustardBar::onTouchDown(Event::SCallbackInfo& info, ITouch::SDownEvent e) {
     // Don't do anything if you're already grabbed a window with another finger
-    if (!inputIsValid() || e.touchID != 0)
+    if (e.touchID != 0)
+        return;
+
+    PHLMONITOR monitor = nullptr;
+    if (e.device && !e.device->m_boundOutput.empty())
+        monitor = State::monitorState()->query().name(e.device->m_boundOutput).run();
+    m_touchMonitor = monitor ? monitor : Desktop::focusState()->monitor();
+
+    if (!m_touchMonitor || !inputIsValid(touchPosition(e.pos)))
         return;
 
     handleDownEvent(info, e);
+}
+
+// A touch event's place, a share of its monitor, in the layout's coordinates.
+Vector2D CCustardBar::touchPosition(const Vector2D& pos) {
+    return m_touchMonitor ? m_touchMonitor->m_position + pos * m_touchMonitor->m_size : Vector2D{};
 }
 
 void CCustardBar::onTouchUp(Event::SCallbackInfo& info, ITouch::SUpEvent e) {
@@ -188,7 +261,7 @@ void CCustardBar::onTouchUp(Event::SCallbackInfo& info, ITouch::SUpEvent e) {
 }
 
 void CCustardBar::onMouseMove(Vector2D coords) {
-    if (!shown())
+    if (m_hidden || !g_pGlobalState->config.enabled->value() || !validMapped(m_pWindow))
         return;
 
     const auto BOX     = assignedBoxGlobal();
@@ -205,7 +278,7 @@ void CCustardBar::onMouseMove(Vector2D coords) {
 
     // Which button the pointer is over, for its hover look. Only checked for
     // whether another window is in the way when the pointer is on this bar.
-    const int HOVERED = OVERBAR && inputIsValid() ? buttonAt(COORDS) : -1;
+    const int HOVERED = OVERBAR && inputIsValid(g_pInputManager->getMouseCoordsInternal()) ? buttonAt(COORDS) : -1;
     if (HOVERED != m_hoveredButton) {
         m_hoveredButton = HOVERED;
         damageEntire();
@@ -219,40 +292,70 @@ void CCustardBar::onMouseMove(Vector2D coords) {
 }
 
 void CCustardBar::onTouchMove(Event::SCallbackInfo& info, ITouch::SMotionEvent e) {
-    if (!m_bDragPending || !m_bTouchEv || !validMapped(m_pWindow) || e.touchID != m_touchId)
+    if (!m_bTouchEv || e.touchID != m_touchId || !validMapped(m_pWindow))
         return;
 
-    if (!m_bDraggingThis) {
-        // Initial setup for dragging a window.
-        (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_ENABLE, m_pWindow.lock());
-        // Pin it so you can change workspaces while dragging a window
-        (void)Config::Actions::pinWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_ENABLE, m_pWindow.lock());
+    // The window never saw this touch begin.
+    if (m_bCancelledDown)
+        info.cancelled = true;
 
-        g_layoutManager->beginDragTarget(m_pWindow.lock()->layoutTarget(), MBIND_MOVE);
+    const auto POS = touchPosition(e.pos);
+
+    if (!m_bDraggingThis) {
+        if (!m_bDragPending)
+            return;
+
+        // Floated for the drag, and pinned so you can change workspaces while
+        // dragging; whichever it was not already is taken back at the end.
+        const auto WINDOW = m_pWindow.lock();
+        m_touchFloated    = !WINDOW->isFloating();
+        if (m_touchFloated)
+            (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_ENABLE, WINDOW);
+        m_touchPinned = !(WINDOW->m_state & Desktop::View::WINDOW_STATE_PINNED);
+        if (m_touchPinned)
+            (void)Config::Actions::pinWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_ENABLE, WINDOW);
+
+        g_layoutManager->beginDragTarget(WINDOW->layoutTarget(), MBIND_MOVE);
+        m_pointerFrom   = g_pInputManager->getMouseCoordsInternal();
         m_bDraggingThis = true;
+        m_bDragPending  = false;
     }
+
+    // Hyprland moves what it drags with the pointer, which a finger leaves
+    // where it was.
+    g_layoutManager->moveMouse(m_pointerFrom + (POS - m_touchFrom));
+}
+
+// The end of a drag begun on the bar: the window is put down, and one that a
+// finger floated or pinned for it is tiled or unpinned again.
+void CCustardBar::endDrag() {
+    if (!m_bDraggingThis)
+        return;
+
+    g_layoutManager->endDragTarget();
+    m_bDraggingThis = false;
+
+    const auto WINDOW = m_pWindow.lock();
+    if (WINDOW && m_touchFloated)
+        (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_DISABLE, WINDOW);
+    else if (WINDOW && m_touchPinned)
+        (void)Config::Actions::pinWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_DISABLE, WINDOW);
+    m_touchFloated = false;
+    m_touchPinned  = false;
+
+    LOG(Log::DEBUG, "[CustardBars] Dragging ended on {:x}", (uintptr_t)WINDOW.get());
 }
 
 void CCustardBar::handleDownEvent(Event::SCallbackInfo& info, std::optional<ITouch::SDownEvent> touchEvent) {
     m_bTouchEv = touchEvent.has_value();
-    if (m_bTouchEv)
-        m_touchId = touchEvent.value().touchID;
+    if (m_bTouchEv) {
+        m_touchId   = touchEvent->touchID;
+        m_touchFrom = touchPosition(touchEvent->pos);
+    }
 
     const auto PWINDOW = m_pWindow.lock();
 
-    auto       COORDS = cursorRelativeToBar();
-    if (m_bTouchEv) {
-        ITouch::SDownEvent e        = touchEvent.value();
-        PHLMONITOR         PMONITOR = nullptr;
-        for (auto& m : State::monitorState()->monitors()) {
-            if (m->m_name == (!e.device->m_boundOutput.empty() ? e.device->m_boundOutput : "")) {
-                PMONITOR = m;
-                break;
-            }
-        }
-        PMONITOR = PMONITOR ? PMONITOR : Desktop::focusState()->monitor();
-        COORDS   = Vector2D(PMONITOR->m_position.x + e.pos.x * PMONITOR->m_size.x, PMONITOR->m_position.y + e.pos.y * PMONITOR->m_size.y) - assignedBoxGlobal().pos();
-    }
+    const auto COORDS = m_bTouchEv ? m_touchFrom - assignedBoxGlobal().pos() : cursorRelativeToBar();
 
     const auto HEIGHT          = g_pGlobalState->config.barHeight->value();
     const auto ON_DOUBLE_CLICK = g_pGlobalState->config.onDoubleClick->value();
@@ -264,17 +367,9 @@ void CCustardBar::handleDownEvent(Event::SCallbackInfo& info, std::optional<ITou
         return;
 
     if (!VECINRECT(COORDS, 0, 0, assignedBoxGlobal().w, HEIGHT - 1)) {
-
-        if (m_bDraggingThis) {
-            if (m_bTouchEv)
-                (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_DISABLE);
-            g_layoutManager->endDragTarget();
-            LOG(Log::DEBUG, "[CustardBars] Dragging ended on {:x}", (uintptr_t)PWINDOW.get());
-        }
-
-        m_bDraggingThis = false;
-        m_bDragPending  = false;
-        m_bTouchEv      = false;
+        endDrag();
+        m_bDragPending = false;
+        m_bTouchEv     = false;
         return;
     }
 
@@ -357,18 +452,14 @@ void CCustardBar::handleUpEvent(Event::SCallbackInfo& info) {
         const bool OVER    = m_bTouchEv || buttonAt(cursorRelativeToBar()) == PRESSED;
         m_pressedButton    = -1;
         damageEntire();
-        if (OVER && PRESSED < sc<int>(g_pGlobalState->buttons.size()))
+        if (m_bTouchEv)
+            m_hoveredButton = -1;
+        // A screen locked since the press lets nothing run.
+        if (OVER && PRESSED < sc<int>(g_pGlobalState->buttons.size()) && !g_pSessionLockManager->isSessionLocked())
             Config::Supplementary::executor()->spawn(g_pGlobalState->buttons[PRESSED].cmd);
     }
 
-    if (m_bDraggingThis) {
-        g_layoutManager->endDragTarget();
-        m_bDraggingThis = false;
-        if (m_bTouchEv)
-            (void)Config::Actions::floatWindow(Config::Actions::eTogglableAction::TOGGLE_ACTION_DISABLE);
-
-        LOG(Log::DEBUG, "[CustardBars] Dragging ended on {:x}", (uintptr_t)m_pWindow.lock().get());
-    }
+    endDrag();
 
     m_bDragPending = false;
     m_bTouchEv     = false;
@@ -649,18 +740,13 @@ void CCustardBar::draw(Render::CRenderContext& ctx, PHLMONITOR monitor, const fl
         g_pDecorationPositioner->repositionDeco(this);
     }
 
-    // Whether floating-only keeps this bar away, checked as it is drawn: a
-    // window can map, and the config be read, in either order as the plugin
-    // loads, and no event is sure to come after both.
-    if (const auto W = m_pWindow.lock(); W && floatHidden(W) != m_bFloatHidden)
+    // Whether the window has a bar, checked as it is drawn: a window can map,
+    // and the config be read, in either order as the plugin loads, and no
+    // event is sure to come after both.
+    if (const auto W = m_pWindow.lock(); W && keptAway(W) != m_bKeptAway)
         updateRules();
 
     if (m_hidden || !validMapped(m_pWindow) || !ENABLED)
-        return;
-
-    const auto PWINDOW = m_pWindow.lock();
-
-    if (!PWINDOW->m_ruleApplicator->decorate().valueOrDefault())
         return;
 
     // The blur behind follows the window's fade alone, as Hyprland's own blur
@@ -759,9 +845,13 @@ void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, c
         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
     }
 
+    // Hyprland dims the blur behind a window along with the window, but never
+    // the blur behind a rect. Left so, a see-through bar comes out brighter
+    // than the window under it, so the blur is darkened here by black of the
+    // dim's strength, laid between it and the bar's color.
     if (SHOULDBLUR)
         g_pHyprOpenGL->renderRect(
-            ctx, titleBarBox, color,
+            ctx, titleBarBox, overBlack(color, (1.F - m_fLight) * blurA),
             CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower(), .blur = true, .blurA = blurA});
     else
         g_pHyprOpenGL->renderRect(ctx, titleBarBox, color,
@@ -845,6 +935,9 @@ void CCustardBar::onConfigReloaded() {
     m_bButtonsDirty      = true;
     m_bTitleColorChanged = true;
     m_pTextTex           = nullptr;
+    // Every icon, not only those drawn next: a button's other icon, or one
+    // that shows on hover, would otherwise come back as it was.
+    m_iconFaces.clear();
 
     // floating_only may have changed.
     updateRules();
@@ -892,8 +985,13 @@ void CCustardBar::setTitle(std::optional<std::string> title) {
     damageEntire();
 }
 
-bool CCustardBar::floatHidden(PHLWINDOW window) {
-    return g_pGlobalState->config.floatingOnly->value() && !window->isFloating();
+bool CCustardBar::keptAway(PHLWINDOW window) {
+    if (g_pGlobalState->config.floatingOnly->value() && !window->isFloating())
+        return true;
+    // Hyprland draws no decorations on these: splash screens and menus from
+    // X11, windows ruled undecorated, and a window filling its monitor.
+    return !window->m_ruleApplicator->decorate().valueOrDefault() || window->backend().traits().suggestsNoBorder ||
+        Fullscreen::controller()->getFullscreenModes(window).internal == Fullscreen::FSMODE_FULLSCREEN;
 }
 
 void CCustardBar::updateRules() {
@@ -917,8 +1015,8 @@ void CCustardBar::updateRules() {
 
     // Hyprland reads a window's rules again when it floats or tiles, so this
     // is where a bar comes and goes with floating.
-    m_bFloatHidden = floatHidden(PWINDOW);
-    if (m_bFloatHidden)
+    m_bKeptAway = keptAway(PWINDOW);
+    if (m_bKeptAway)
         m_hidden = true;
 
     if (prevHidden != m_hidden) {
