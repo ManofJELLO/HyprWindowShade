@@ -47,6 +47,18 @@ static CHyprColor withAlpha(CHyprColor c, float a) {
     return c;
 }
 
+// A color as Hyprland dims a window's own pixels: darker, as see-through as before.
+static CHyprColor dimmed(CHyprColor c, float light) {
+    c.r *= light;
+    c.g *= light;
+    c.b *= light;
+    return c;
+}
+
+static Config::CGradientValueData dimmedGradient(CHyprColor c, float light) {
+    return Config::CGradientValueData(dimmed(c, light));
+}
+
 CCustardBar::CCustardBar(PHLWINDOW pWindow) : IHyprWindowDecoration(pWindow) {
     m_pWindow = pWindow;
 
@@ -431,7 +443,7 @@ void CCustardBar::renderBarTitle(const Vector2D& bufferSize, const float scale) 
         return;
     }
 
-    const CHyprColor COLOR = m_bForcedTitleColor.value_or(configColor(COLORVAL));
+    const CHyprColor COLOR = dimmed(m_bForcedTitleColor.value_or(configColor(COLORVAL)), m_fTitleLight);
     m_pTextTex             = g_pHyprRenderer->renderText(m_szLastTitle, COLOR, scaledSize, false, FONT, maxWidth, WEIGHT.m_value);
 }
 
@@ -450,9 +462,10 @@ bool CCustardBar::buttonActive(const SCustardButton& button) {
     return false;
 }
 
-// A PNG, `height` pixels high, drawn in `color` from its alpha when tinted.
-// Scaled by whole steps with no smoothing, so pixel art stays sharp.
-static SP<Render::ITexture> imageTexture(std::string path, int height, const CHyprColor& color, bool tint) {
+// A PNG, `height` pixels high, drawn in `color` from its alpha when tinted,
+// and darkened to `light` of itself when not. Scaled by whole steps with no
+// smoothing, so pixel art stays sharp.
+static SP<Render::ITexture> imageTexture(std::string path, int height, const CHyprColor& color, bool tint, float light) {
     if (path.starts_with("~/")) {
         const char* home = std::getenv("HOME");
         path             = std::string(home ? home : "") + path.substr(1);
@@ -478,6 +491,14 @@ static SP<Render::ITexture> imageTexture(std::string path, int height, const CHy
     } else {
         cairo_set_source(cr, pattern);
         cairo_paint(cr);
+        if (light < 1.F) {
+            // Black laid over the picture only where it is drawn: its colors
+            // go darker and its alpha stays.
+            cairo_identity_matrix(cr);
+            cairo_set_operator(cr, CAIRO_OPERATOR_ATOP);
+            cairo_set_source_rgba(cr, 0, 0, 0, 1.0 - light);
+            cairo_paint(cr);
+        }
     }
     cairo_pattern_destroy(pattern);
     cairo_destroy(cr);
@@ -489,26 +510,42 @@ static SP<Render::ITexture> imageTexture(std::string path, int height, const CHy
     return tex;
 }
 
-SP<Render::ITexture> CCustardBar::iconTexture(SCustardButton& button, bool active, float scale, const CHyprColor& color) {
+// The icon in `color`, dimmed as the bar's textures are now.
+SP<Render::ITexture> CCustardBar::iconTexture(size_t index, bool active, float scale, const CHyprColor& color) {
+    const auto&        button    = g_pGlobalState->buttons[index];
     const bool         USEACTIVE = active && (!button.iconActive.empty() || !button.imageActive.empty());
     const std::string& TEXT      = USEACTIVE ? button.iconActive : button.icon;
     const std::string& IMAGE     = USEACTIVE ? button.imageActive : button.image;
-    SIconFace&         face      = USEACTIVE ? button.faceActive : button.face;
 
     if (TEXT.empty() && IMAGE.empty())
         return nullptr;
 
-    if (face.tex && face.tex->m_texID != 0 && std::abs(face.scale - scale) < 1e-6 && face.color == color && !m_bButtonsDirty)
+    if (m_iconFaces.size() != g_pGlobalState->buttons.size())
+        m_iconFaces.resize(g_pGlobalState->buttons.size());
+    SIconFace& face = m_iconFaces[index][USEACTIVE ? 1 : 0];
+
+    if (face.tex && face.tex->m_texID != 0 && std::abs(face.scale - scale) < 1e-6 && face.color == color && face.light == m_fTexLight && !m_bButtonsDirty)
         return face.tex;
 
-    const float ICONSIZE = button.iconSize > 0 ? button.iconSize : button.size * 0.62F;
-    const int   PIXELS   = std::round(ICONSIZE * scale);
+    const float      ICONSIZE = button.iconSize > 0 ? button.iconSize : button.size * 0.62F;
+    const int        PIXELS   = std::round(ICONSIZE * scale);
+    const CHyprColor DIMMED   = dimmed(color, m_fTexLight);
 
-    face.tex   = !IMAGE.empty() ? imageTexture(IMAGE, PIXELS, color, button.tint) :
-                                  g_pHyprRenderer->renderText(TEXT, color, PIXELS, false, g_pGlobalState->config.barTextFont->value(), std::round(button.size * scale));
+    face.tex   = !IMAGE.empty() ? imageTexture(IMAGE, PIXELS, DIMMED, button.tint, m_fTexLight) :
+                                  g_pHyprRenderer->renderText(TEXT, DIMMED, PIXELS, false, g_pGlobalState->config.barTextFont->value(), std::round(button.size * scale));
     face.scale = scale;
     face.color = color;
+    face.light = m_fTexLight;
     return face.tex;
+}
+
+// How much of its color a window's bar keeps: Hyprland dims a window by
+// tinting its own pixels and leaves decorations as they are, so the bar
+// takes the same tint here.
+float CCustardBar::lightKept(PHLWINDOW window) {
+    if (!g_pGlobalState->config.dimWithWindow->value() || window->m_ruleApplicator->noDim().valueOrDefault())
+        return 1.F;
+    return std::clamp(1.F - window->presentation().dimPercent(), 0.F, 1.F);
 }
 
 void CCustardBar::renderButtons(Render::CRenderContext& ctx, const CBox& barBox, const float scale, const float a, const Render::SWindowRenderPresentation& presentation) {
@@ -523,8 +560,9 @@ void CCustardBar::renderButtons(Render::CRenderContext& ctx, const CBox& barBox,
     const int  LIFT          = c.buttonHoverLift->value();
     const int  BORDER        = c.buttonBorderSize->value();
     const auto RADIUS        = c.buttonRadius->value();
-    const auto HOVERCOLOR    = configColor(c.buttonHoverColor->value());
-    const auto PRESSEDCOLOR  = configColor(c.buttonPressedColor->value());
+    const auto L             = m_fLight;
+    const auto HOVERCOLOR    = dimmed(configColor(c.buttonHoverColor->value()), L);
+    const auto PRESSEDCOLOR  = dimmed(configColor(c.buttonPressedColor->value()), L);
     const bool ICONONHOVER   = c.iconOnHover->value();
     const bool HARD          = SHADOW == "hard" && OFFSET > 0;
     const bool SOFT          = SHADOW == "soft";
@@ -549,7 +587,7 @@ void CCustardBar::renderButtons(Render::CRenderContext& ctx, const CBox& barBox,
         const CBox FACE = onScreen(face);
 
         if (HARD)
-            g_pHyprOpenGL->renderRect(ctx, onScreen(slot.box.copy().translate({sc<double>(OFFSET), sc<double>(OFFSET)})), withAlpha(configColor(c.buttonShadowColor->value()), a),
+            g_pHyprOpenGL->renderRect(ctx, onScreen(slot.box.copy().translate({sc<double>(OFFSET), sc<double>(OFFSET)})), withAlpha(dimmed(configColor(c.buttonShadowColor->value()), L), a),
                                       {.round = ROUND, .roundingPower = 2.F});
 
         // Soft: a raised face, lit from the top left; deeper under the pointer,
@@ -561,9 +599,9 @@ void CCustardBar::renderButtons(Render::CRenderContext& ctx, const CBox& barBox,
             // The light one goes first: where the two overlap, the dark one,
             // which is the one that reads, stays on top.
             g_pHyprOpenGL->renderRoundedShadow(ctx, FACE.copy().translate({-D, -D}).expand(R), ROUND + R, 2.F, R,
-                                               Config::CGradientValueData(configColor(c.buttonShadowLightColor->value())), a, presentation);
+                                               dimmedGradient(configColor(c.buttonShadowLightColor->value()), L), a, presentation);
             g_pHyprOpenGL->renderRoundedShadow(ctx, FACE.copy().translate({D, D}).expand(R), ROUND + R, 2.F, R,
-                                               Config::CGradientValueData(configColor(c.buttonShadowColor->value())), a, presentation);
+                                               dimmedGradient(configColor(c.buttonShadowColor->value()), L), a, presentation);
         }
 
         CHyprColor bg = button.bgcol;
@@ -572,17 +610,17 @@ void CCustardBar::renderButtons(Render::CRenderContext& ctx, const CBox& barBox,
 
         CBox inner = FACE;
         if (BORDER > 0) {
-            g_pHyprOpenGL->renderRect(ctx, FACE, withAlpha(configColor(c.buttonBorderColor->value()), a), {.round = ROUND, .roundingPower = 2.F});
+            g_pHyprOpenGL->renderRect(ctx, FACE, withAlpha(dimmed(configColor(c.buttonBorderColor->value()), L), a), {.round = ROUND, .roundingPower = 2.F});
             const double B = std::round(BORDER * scale);
             inner          = CBox{FACE.x + B, FACE.y + B, FACE.w - 2 * B, FACE.h - 2 * B};
         }
         const int INNERROUND = std::max(0, ROUND - sc<int>(std::round(BORDER * scale)));
 
         if (bg.a > 0 && inner.w > 0 && inner.h > 0)
-            g_pHyprOpenGL->renderRect(ctx, inner, withAlpha(bg, a), {.round = INNERROUND, .roundingPower = 2.F});
+            g_pHyprOpenGL->renderRect(ctx, inner, withAlpha(dimmed(bg, L), a), {.round = INNERROUND, .roundingPower = 2.F});
 
         if (SOFT && PRESSED)
-            g_pHyprOpenGL->renderInnerGlow(ctx, inner, INNERROUND, 2.F, std::round(RANGE * scale), Config::CGradientValueData(configColor(c.buttonShadowColor->value())), 2, a);
+            g_pHyprOpenGL->renderInnerGlow(ctx, inner, INNERROUND, 2.F, std::round(RANGE * scale), dimmedGradient(configColor(c.buttonShadowColor->value()), L), 2, a);
 
         if (HOVERED && !PRESSED && HOVERCOLOR.a > 0)
             g_pHyprOpenGL->renderRect(ctx, inner, withAlpha(HOVERCOLOR, a), {.round = INNERROUND, .roundingPower = 2.F});
@@ -593,7 +631,7 @@ void CCustardBar::renderButtons(Render::CRenderContext& ctx, const CBox& barBox,
             continue;
 
         const CHyprColor FG  = button.userfg ? button.fgcol : (bg.r + bg.g + bg.b < 1.5) ? CHyprColor(0xFFFFFFFF) : CHyprColor(0xFF000000);
-        const auto       TEX = iconTexture(button, buttonActive(button), scale, FG);
+        const auto       TEX = iconTexture(slot.index, buttonActive(button), scale, FG);
         if (!TEX || TEX->m_texID == 0)
             continue;
 
@@ -653,7 +691,10 @@ void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, c
     if (DEST_COLOR != m_cRealBarColor->goal())
         *m_cRealBarColor = DEST_COLOR;
 
-    CHyprColor color = m_cRealBarColor->value();
+    m_fLight    = lightKept(PWINDOW);
+    m_fTexLight = std::round(m_fLight * 64.F) / 64.F;
+
+    CHyprColor color = dimmed(m_cRealBarColor->value(), m_fLight);
 
     color.a *= a;
     const bool BUTTONSRIGHT = ALIGNBUTTONS != "left";
@@ -730,8 +771,10 @@ void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, c
     const int  SCALEDTEXTSIZE = std::round(g_pGlobalState->config.barTextSize->value() * pMonitor->m_scale);
     const auto TITLE          = m_forcedTitle.value_or(PWINDOW->metadata().title());
     if (ENABLETITLE &&
-        (m_szLastTitle != TITLE || m_bWindowSizeChanged || !m_pTextTex || m_pTextTex->m_texID == 0 || m_bTitleColorChanged || m_iLastScaledTextSize != SCALEDTEXTSIZE)) {
+        (m_szLastTitle != TITLE || m_bWindowSizeChanged || !m_pTextTex || m_pTextTex->m_texID == 0 || m_bTitleColorChanged || m_iLastScaledTextSize != SCALEDTEXTSIZE ||
+         m_fTitleLight != m_fTexLight)) {
         m_szLastTitle = TITLE;
+        m_fTitleLight = m_fTexLight;
         renderBarTitle(BARBUF, pMonitor->m_scale);
         m_iLastScaledTextSize = SCALEDTEXTSIZE;
     }
@@ -750,7 +793,7 @@ void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, c
     // The line between the bar and the window, along the bar's bottom.
     if (SEPARATOR > 0) {
         const double S = std::round(SEPARATOR * pMonitor->m_scale);
-        g_pHyprOpenGL->renderRect(ctx, CBox{textBox.x, textBox.y + textBox.h - S, textBox.w, S}, withAlpha(configColor(g_pGlobalState->config.separatorColor->value()), a),
+        g_pHyprOpenGL->renderRect(ctx, CBox{textBox.x, textBox.y + textBox.h - S, textBox.w, S}, withAlpha(dimmed(configColor(g_pGlobalState->config.separatorColor->value()), m_fLight), a),
                                   {});
     }
 

@@ -243,6 +243,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     c.iconOnHover             = flag("plugin:custardbars:icon_on_hover", "Icons show only while the pointer is over a button", false);
     c.buttonsOnHover          = flag("plugin:custardbars:buttons_on_hover", "Buttons show only while the pointer is over the bar", false);
     c.floatingOnly            = flag("plugin:custardbars:floating_only", "Bars on floating windows only", true);
+    c.dimWithWindow           = flag("plugin:custardbars:dim_with_window", "Dim the bar with its window (decoration:dim_inactive)", true);
 
     c.barTextFont         = text("plugin:custardbars:bar_text_font", "The title's font", "Sans");
     c.barTextAlign        = text("plugin:custardbars:bar_text_align", "The title's place: left or center", "center");
@@ -256,7 +257,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
              c.barPadding,         c.barButtonPadding,  c.separatorSize,       c.buttonRadius,      c.buttonBorderSize,        c.buttonShadowOffset,
              c.buttonShadowRange,  c.buttonHoverLift,   c.windowShadowOffset,  c.barTextWeight,     c.barBlur,                 c.barTitleEnabled,
              c.barPartOfWindow,    c.barPrecedenceOverBorder, c.enabled,       c.iconOnHover,       c.buttonsOnHover,          c.floatingOnly,
-             c.barTextFont,        c.barTextAlign,      c.barButtonsAlignment, c.onDoubleClick,     c.buttonShadow}) {
+             c.dimWithWindow,      c.barTextFont,       c.barTextAlign,        c.barButtonsAlignment, c.onDoubleClick,         c.buttonShadow}) {
         HyprlandAPI::addConfigValueV2(PHANDLE, v);
     }
 

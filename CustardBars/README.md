@@ -14,6 +14,10 @@ CustardBars began as [hyprbars](https://github.com/hyprwm/hyprland-plugins)
 - Behind a see-through bar, the blur fades with the window, as Hyprland's blur
   behind the window does. It is not dimmed by the window's opacity, so an
   unfocused window's bar matches its body.
+- An unfocused window's bar dims with it (`decoration:dim_inactive`), by the
+  same amount as the window, unless `dim_with_window` is off or a `no_dim`
+  rule keeps the window bright. Hyprland itself dims only the window's own
+  pixels, never its decorations.
 - Buttons can show a PNG, tinted in the button's foreground color, or a
   second icon while the window is maximized, floating, fullscreen or pinned.
 - A button acts when the mouse is released over it, so a press can be taken
@@ -75,6 +79,7 @@ window's bar; `set_title(window)` gives the window's own back.
 |---|---|---|
 | `enabled` | true | |
 | `floating_only` | true | bars on floating windows only |
+| `dim_with_window` | true | dim the bar with its window |
 | `bar_height` | 30 | |
 | `bar_color` | 0xff2b2b2b | |
 | `bar_blur` | false | blur behind a see-through bar |

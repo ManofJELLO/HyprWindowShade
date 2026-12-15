@@ -13,11 +13,12 @@
 inline HANDLE PHANDLE = nullptr;
 
 // One drawn face of a button's icon: the text or picture, made into a texture
-// for one scale and one color.
+// for one scale, one color and one dim.
 struct SIconFace {
     SP<Render::ITexture> tex;
     float                scale = 0;
     CHyprColor           color;
+    float                light = 1;
 };
 
 struct SCustardButton {
@@ -38,8 +39,6 @@ struct SCustardButton {
     std::string iconActive  = "";
     std::string imageActive = "";
     std::string activeWhen  = "";
-
-    SIconFace   face, faceActive;
 };
 
 class CCustardBar;
@@ -57,7 +56,8 @@ struct SGlobalState {
         SP<Config::Values::CIntValue>        barHeight, barTextSize, barPadding, barButtonPadding, separatorSize, buttonRadius, buttonBorderSize, buttonShadowOffset,
             buttonShadowRange, buttonHoverLift, windowShadowOffset;
         SP<Config::Values::CFontWeightValue> barTextWeight;
-        SP<Config::Values::CBoolValue>       barBlur, barTitleEnabled, barPartOfWindow, barPrecedenceOverBorder, enabled, iconOnHover, buttonsOnHover, floatingOnly;
+        SP<Config::Values::CBoolValue>       barBlur, barTitleEnabled, barPartOfWindow, barPrecedenceOverBorder, enabled, iconOnHover, buttonsOnHover, floatingOnly,
+            dimWithWindow;
         SP<Config::Values::CStringValue>     barTextFont, barTextAlign, barButtonsAlignment, onDoubleClick, buttonShadow;
     } config;
 };

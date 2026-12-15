@@ -2,6 +2,8 @@
 
 #define WLR_USE_UNSTABLE
 
+#include <array>
+
 #include <hyprland/src/render/decorations/IHyprWindowDecoration.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/gl/GLTexture.hpp>
@@ -98,12 +100,24 @@ class CCustardBar : public IHyprWindowDecoration {
 
     PHLANIMVAR<CHyprColor>     m_cRealBarColor;
 
+    // How much of its color the bar keeps under the window's dim, 1 for all
+    // of it; and the same for the textures, in steps, so a dim fading in
+    // redraws the title and icons a few times rather than every frame.
+    float                      m_fLight      = 1.F;
+    float                      m_fTexLight   = 1.F;
+    float                      m_fTitleLight = 1.F;
+
+    // Each button's icon as this bar last drew it, plain and active: kept
+    // per bar, since an unfocused bar may draw them dimmed.
+    std::vector<std::array<SIconFace, 2>> m_iconFaces;
+
     Vector2D                   cursorRelativeToBar();
 
     void renderPass(Render::CRenderContext& ctx, PHLMONITOR, float const& a, float blurA, const Render::SWindowRenderPresentation& presentation);
     void renderBarTitle(const Vector2D& bufferSize, const float scale);
     void renderButtons(Render::CRenderContext& ctx, const CBox& barBox, const float scale, const float a, const Render::SWindowRenderPresentation& presentation);
-    SP<Render::ITexture> iconTexture(SCustardButton& button, bool active, float scale, const CHyprColor& color);
+    SP<Render::ITexture> iconTexture(size_t index, bool active, float scale, const CHyprColor& color);
+    static float         lightKept(PHLWINDOW window);
     bool                 buttonActive(const SCustardButton& button);
     static bool          floatHidden(PHLWINDOW window);
 
