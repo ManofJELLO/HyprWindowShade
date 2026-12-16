@@ -815,10 +815,9 @@ void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, c
     g_pHyprOpenGL->scissor(ctx, titleBarBox);
 
     if (ROUNDING) {
-        // the +1 is a shit garbage temp fix until renderRect supports an alpha matte
-        CBox windowBox = {PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT).x + PWINDOW->presentation().floatingOffset().x - pMonitor->m_position.x + 1,
-                          PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT).y + PWINDOW->presentation().floatingOffset().y - pMonitor->m_position.y + 1,
-                          PWINDOW->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT).x - 2, PWINDOW->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT).y - 2};
+        CBox windowBox = {PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT).x + PWINDOW->presentation().floatingOffset().x - pMonitor->m_position.x,
+                          PWINDOW->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT).y + PWINDOW->presentation().floatingOffset().y - pMonitor->m_position.y,
+                          PWINDOW->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT).x, PWINDOW->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT).y};
 
         if (windowBox.w < 1 || windowBox.h < 1)
             return;
@@ -837,8 +836,23 @@ void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, c
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 
         windowBox.translate(WORKSPACEOFFSET).scale(pMonitor->m_scale).round();
-        g_pHyprOpenGL->renderRect(ctx, windowBox, CHyprColor(0, 0, 0, 0),
-                                  CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower()});
+
+        // The bar is cut only where the window covers a pixel whole: along the
+        // curve its edge is smoothed, and the bar has to be there behind it.
+        // Hyprland draws that curve one pixel less round than it is set. The
+        // shape cut is two pixels inside it round the same center, as the
+        // stencil takes every pixel it touches. The straight edges, which are
+        // not smoothed, are cut one pixel in.
+        const auto CUT = [&](const CBox& b, int round) {
+            if (b.w >= 1 && b.h >= 1)
+                g_pHyprOpenGL->renderRect(ctx, b, CHyprColor(0, 0, 0, 0),
+                                          CHyprOpenGLImpl::SRectRenderData{.round = round, .roundingPower = m_pWindow->presentation().roundingPower()});
+        };
+        const double R = std::round(ROUNDING * pMonitor->m_scale);
+        const CBox&  W = windowBox;
+        CUT({W.x + 2, W.y + 2, W.w - 4, W.h - 4}, std::max(0, sc<int>(R) - 3));
+        CUT({W.x + R, W.y + 1, W.w - 2 * R, W.h - 2}, 0);
+        CUT({W.x + 1, W.y + R, W.w - 2, W.h - 2 * R}, 0);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
         glStencilFunc(GL_NOTEQUAL, 1, -1);
@@ -947,8 +961,16 @@ void CCustardBar::onConfigReloaded() {
 }
 
 void CCustardBar::damageEntire() {
-    // With room for the buttons' shadows and lift, which reach past the bar.
-    g_pHyprRenderer->damageBox(assignedBoxGlobal().expand(g_pGlobalState->config.buttonShadowOffset->value() + g_pGlobalState->config.buttonShadowRange->value() + 2));
+    // With room for the buttons' shadows and lift, which reach past the bar,
+    // and for the window's top corners, which the bar goes on under and over.
+    CBox box = assignedBoxGlobal().expand(g_pGlobalState->config.buttonShadowOffset->value() + g_pGlobalState->config.buttonShadowRange->value() + 2);
+    if (const auto WINDOW = m_pWindow.lock())
+        box.h += WINDOW->presentation().rounding() + WINDOW->presentation().borderSize();
+    g_pHyprRenderer->damageBox(box);
+}
+
+CHyprColor CCustardBar::drawnColor(float a) {
+    return withAlpha(dimmed(m_cRealBarColor->value(), m_fLight), a);
 }
 
 Vector2D CCustardBar::cursorRelativeToBar() {

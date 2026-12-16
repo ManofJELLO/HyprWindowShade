@@ -63,6 +63,9 @@ class CCustardBar : public IHyprWindowDecoration {
 
     CBox                               assignedBoxGlobal();
 
+    // The bar's color as it was last drawn, dim and all, at opacity `a`.
+    CHyprColor                         drawnColor(float a);
+
     WP<CCustardBar>                    m_self;
 
   private:

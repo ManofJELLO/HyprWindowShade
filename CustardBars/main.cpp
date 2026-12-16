@@ -31,6 +31,7 @@
 
 #include "barDeco.hpp"
 #include "shadowDeco.hpp"
+#include "cornerDeco.hpp"
 #include "globals.hpp"
 
 extern "C" {
@@ -52,9 +53,11 @@ static void onNewWindow(PHLWINDOW window) {
     bar->m_self = bar;
     bar->updateRules();
 
-    auto shadow = Hyprutils::Memory::makeShared<CCustardShadow>(window, bar);
+    auto shadow  = Hyprutils::Memory::makeShared<CCustardShadow>(window, bar);
+    auto corners = Hyprutils::Memory::makeShared<CCustardCorners>(window, bar);
     HyprlandAPI::addWindowDecoration(PHANDLE, window, std::move(bar));
     HyprlandAPI::addWindowDecoration(PHANDLE, window, std::move(shadow));
+    HyprlandAPI::addWindowDecoration(PHANDLE, window, std::move(corners));
 }
 
 static void onPreConfigReload() {
@@ -286,6 +289,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
 
     g_pHyprRenderer->context().m_pass.removeAllOfType("CCustardBarPassElement");
     g_pHyprRenderer->context().m_pass.removeAllOfType("CCustardShadowPassElement");
+    g_pHyprRenderer->context().m_pass.removeAllOfType("CCustardCornersPassElement");
 
     Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->barColorRuleIdx);
     Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->titleColorRuleIdx);

@@ -19,6 +19,8 @@ CustardBars began as [hyprbars](https://github.com/hyprwm/hyprland-plugins)
   rule keeps the window bright. Hyprland itself dims the window and the blur
   behind it, never its decorations; a see-through bar's blur is dimmed too, so
   it goes on matching a see-through window.
+- No line of the desktop shows between a bar and the rounded top corners of its
+  window, where Hyprland's blur behind the window would draw over the bar.
 - Buttons can show a PNG, tinted in the button's foreground color, or a
   second icon while the window is maximized, floating, fullscreen or pinned.
 - A button acts when the mouse is released over it, so a press can be taken
