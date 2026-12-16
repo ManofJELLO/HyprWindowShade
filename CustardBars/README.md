@@ -11,9 +11,10 @@ CustardBars began as [hyprbars](https://github.com/hyprwm/hyprland-plugins)
 
 - Bars go on floating windows only, unless `floating_only` is off. A window
   gains or loses its bar as it floats or tiles.
-- Behind a see-through bar, the blur fades with the window, as Hyprland's blur
-  behind the window does. It is not dimmed by the window's opacity, so an
-  unfocused window's bar matches its body.
+- The blur behind a see-through bar is the one Hyprland draws behind the window,
+  as large and as strong, so nothing steps where the two meet. Hyprland blurs
+  less behind a window the more see-through it is, but always in full behind a
+  bar drawn as a plain box.
 - An unfocused window's bar dims with it (`decoration:dim_inactive`), by the
   same amount as the window, unless `dim_with_window` is off or a `no_dim`
   rule keeps the window bright. Hyprland itself dims the window and the blur

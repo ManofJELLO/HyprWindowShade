@@ -14,14 +14,22 @@ std::vector<UP<IPassElement>> CCustardBarPassElement::draw(Render::CRenderContex
     return {};
 }
 
-bool CCustardBarPassElement::needsLiveBlur(Render::CRenderContext&) {
+bool CCustardBarPassElement::blurs() {
     static auto PENABLEBLURGLOBAL = CConfigValue<Config::BOOL>("decoration:blur:enabled");
 
     CHyprColor  color = data.deco->m_bForcedBarColor.value_or(CHyprColor{static_cast<uint64_t>(g_pGlobalState->config.barColor->value())});
     color.a *= data.a;
-    const bool SHOULDBLUR = g_pGlobalState->config.barBlur->value() && *PENABLEBLURGLOBAL && color.a < 1.F;
+    return g_pGlobalState->config.barBlur->value() && *PENABLEBLURGLOBAL && color.a < 1.F;
+}
 
-    return SHOULDBLUR;
+// Whether the blur is Hyprland's ready-made one of the wallpaper, as it is
+// behind the window.
+bool CCustardBarPassElement::blurIsReady(Render::CRenderContext& ctx) {
+    return g_pHyprRenderer->shouldUseNewBlurOptimizations(ctx, nullptr, data.deco->m_pWindow.lock());
+}
+
+bool CCustardBarPassElement::needsLiveBlur(Render::CRenderContext& ctx) {
+    return blurs() && !blurIsReady(ctx);
 }
 
 std::optional<CBox> CCustardBarPassElement::boundingBox(Render::CRenderContext& ctx) {
@@ -29,6 +37,6 @@ std::optional<CBox> CCustardBarPassElement::boundingBox(Render::CRenderContext& 
     return data.deco->assignedBoxGlobal().translate(-ctx.m_data.pMonitor->m_position).expand(10);
 }
 
-bool CCustardBarPassElement::needsPrecomputeBlur(Render::CRenderContext&) {
-    return false;
+bool CCustardBarPassElement::needsPrecomputeBlur(Render::CRenderContext& ctx) {
+    return blurs() && blurIsReady(ctx);
 }

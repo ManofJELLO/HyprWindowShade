@@ -755,6 +755,60 @@ void CCustardBar::draw(Render::CRenderContext& ctx, PHLMONITOR monitor, const fl
     Render::IHyprRenderer::addPassElement(ctx, makeUnique<CCustardBarPassElement>(data));
 }
 
+// Hyprland's own blur behind a rect is always at its full size, but behind a
+// window it is smaller the more see-through the window is, and it is fainter
+// too with ignore_opacity off. Drawn the first way, the bar had a softer
+// picture of the desktop than the window under it, and the two met in a step.
+// So this asks for it the second way; and for a window behind which Hyprland
+// puts its ready-made blur of the wallpaper, as it does when tiled, for that.
+float CCustardBar::renderBlur(Render::CRenderContext& ctx, const CBox& box, int round, float a, float fadeA, const Render::SWindowRenderPresentation& presentation) {
+    static auto PIGNOREOPACITY = CConfigValue<Config::INTEGER>("decoration:blur:ignore_opacity");
+
+    const auto  PWINDOW = m_pWindow.lock();
+    CRegion     damage{ctx.m_data.damage};
+    damage.intersect(box);
+    if (!PWINDOW || damage.empty())
+        return 0.F;
+
+    // A window whose contents do not fill it has its blur drawn as a rect's.
+    const auto  SURFACE  = PWINDOW->wlSurface();
+    const bool  AS_RECT  = SURFACE && SURFACE->small() && !SURFACE->m_fillIgnoreSmall;
+    const float STRENGTH = AS_RECT ? fadeA : a;
+    const float ALPHA    = AS_RECT || *PIGNOREOPACITY ? fadeA : a * fadeA;
+    const float POWER    = PWINDOW->presentation().roundingPower();
+
+    // Making a blur turns the stencil off, which keeps the bar out from under
+    // the window.
+    const bool           MASKED = glIsEnabled(GL_STENCIL_TEST);
+    SP<Render::ITexture> blurred;
+    if (g_pHyprRenderer->shouldUseNewBlurOptimizations(ctx, nullptr, PWINDOW))
+        blurred = g_pHyprRenderer->getBlurTexture(ctx);
+    else if (const auto FB = g_pHyprRenderer->blurMainFramebuffer(
+                 ctx, STRENGTH, damage,
+                 {.patternBox = box, .owner = m_pWindow, .shape = Render::SBlurShape{.box = box, .radius = sc<float>(round), .roundingPower = POWER}, .workspacePresentation = presentation});
+             FB)
+        blurred = FB->getTexture();
+    g_pHyprOpenGL->setCapStatus(GL_STENCIL_TEST, MASKED);
+    if (!blurred)
+        return 0.F;
+
+    const auto SAVEDMODIF  = ctx.m_data.renderModif;
+    ctx.m_data.renderModif = {};
+    g_pHyprOpenGL->renderTexture(ctx, blurred, box,
+                                 {
+                                     .damage                      = &damage,
+                                     .a                           = ALPHA,
+                                     .round                       = round,
+                                     .roundingPower               = POWER,
+                                     .allowCustomUV               = true,
+                                     .allowDim                    = false,
+                                     .primarySurfaceUVTopLeft     = box.pos() / blurred->m_size,
+                                     .primarySurfaceUVBottomRight = (box.pos() + box.size()) / blurred->m_size,
+                                 });
+    ctx.m_data.renderModif = SAVEDMODIF;
+    return ALPHA;
+}
+
 void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, const float& a, float blurA, const Render::SWindowRenderPresentation& presentation) {
     const auto  PWINDOW = m_pWindow.lock();
 
@@ -855,21 +909,19 @@ void CCustardBar::renderPass(Render::CRenderContext& ctx, PHLMONITOR pMonitor, c
         CUT({W.x + 1, W.y + R, W.w - 2, W.h - 2 * R}, 0);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
+        // Nothing drawn from here marks what it draws, or the blur would keep
+        // the color from going over it.
         glStencilFunc(GL_NOTEQUAL, 1, -1);
-        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
     }
 
     // Hyprland dims the blur behind a window along with the window, but never
     // the blur behind a rect. Left so, a see-through bar comes out brighter
     // than the window under it, so the blur is darkened here by black of the
     // dim's strength, laid between it and the bar's color.
-    if (SHOULDBLUR)
-        g_pHyprOpenGL->renderRect(
-            ctx, titleBarBox, overBlack(color, (1.F - m_fLight) * blurA),
-            CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower(), .blur = true, .blurA = blurA});
-    else
-        g_pHyprOpenGL->renderRect(ctx, titleBarBox, color,
-                                  CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower()});
+    const float BLURRED = SHOULDBLUR ? renderBlur(ctx, titleBarBox, sc<int>(scaledRounding), a, blurA, presentation) : 0.F;
+    g_pHyprOpenGL->renderRect(ctx, titleBarBox, BLURRED > 0.F ? overBlack(color, (1.F - m_fLight) * BLURRED) : color,
+                              CHyprOpenGLImpl::SRectRenderData{.round = sc<int>(scaledRounding), .roundingPower = m_pWindow->presentation().roundingPower()});
 
     // render title
     const int  SCALEDTEXTSIZE = std::round(g_pGlobalState->config.barTextSize->value() * pMonitor->m_scale);

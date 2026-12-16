@@ -121,6 +121,9 @@ class CCustardBar : public IHyprWindowDecoration {
     void renderButtons(Render::CRenderContext& ctx, const CBox& barBox, const float scale, const float a, const Render::SWindowRenderPresentation& presentation);
     SP<Render::ITexture> iconTexture(size_t index, bool active, float scale, const CHyprColor& color);
     static float         lightKept(PHLWINDOW window);
+    // The blur behind the bar, the very one Hyprland draws behind the window.
+    // How opaque it was drawn, 0 if there was none to draw.
+    float                renderBlur(Render::CRenderContext& ctx, const CBox& box, int round, float a, float fadeA, const Render::SWindowRenderPresentation& presentation);
     bool                 buttonActive(const SCustardButton& button);
     // Whether the window has no bar to draw, whatever the rules of the bar's
     // own say: tiled under floating_only, undecorated, or fullscreen.

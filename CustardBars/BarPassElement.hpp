@@ -9,7 +9,8 @@ class CCustardBarPassElement : public IPassElement {
     struct SBarData {
         CCustardBar* deco = nullptr;
         float        a    = 1.F;
-        // The window's fade alone: the blur behind is not dimmed by its opacity.
+        // The window's fade alone, without its opacity, which the blur behind
+        // takes in its own way.
         float                             blurA = 1.F;
         Render::SWindowRenderPresentation presentation;
     };
@@ -31,5 +32,8 @@ class CCustardBarPassElement : public IPassElement {
     }
 
   private:
+    bool     blurs();
+    bool     blurIsReady(Render::CRenderContext& ctx);
+
     SBarData data;
 };
